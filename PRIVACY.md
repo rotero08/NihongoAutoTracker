@@ -1,31 +1,56 @@
 # Privacy Policy
 
-NihongoAutoTracker is an open-source browser extension designed to facilitate manual and semi-automatic logging of Japanese language immersion to the NihongoTracker platform.
+NihongoAutoTracker is an open-source browser extension for logging Japanese immersion to the NihongoTracker platform. This page lists what it stores, what it sends, and when.
+
+The developer receives nothing: the extension has no analytics, telemetry or advertising, and no server of its own.
 
 ---
 
-## 1. Data Collection & Local Storage
-NihongoAutoTracker does not collect, store, or transmit any personal data to the extension developer or any unauthorized third parties. 
+## 1. Data Stored on Your Device
+Everything below is kept in your browser's extension storage and is never sent to the developer.
 
-* **Local Storage:** All configuration settings, temporary immersion queues, and API keys are stored locally on your device using your browser's local storage engine (`storage.local`).
-* **No Telemetry:** No analytics trackers, advertisements, or telemetry packages are bundled with this extension.
+* Your settings, including your NihongoTracker API key and username and, if you use the Stremio integration, your Trakt application credentials and access tokens.
+* Queued logs, reading history, linked books, the reading positions that stop re-reading from being counted twice, and records of logs already sent or removed.
+* Cached copies of your NihongoTracker stats and history, and a debug log that you can read and copy from the settings page.
 
-## 2. Data Transmission
-Immersion logging data (such as media titles, reading duration, video watch time, volume numbers, and character counts) is transmitted only to the official NihongoTracker server (`https://nihongotracker.app`). The lookup requests described in section 3 carry media identifiers or titles, never your logs or your NihongoTracker API key.
+A backup file that you export from the settings contains your settings, site lists, themes and rules. It never contains your API key, username, Trakt client secret or Trakt tokens.
 
-* **User Intent:** Data transmission only occurs when you manually initiate a sync, use the context-menu logging features, or enable user-configured automatic queues.
-* **Authentication:** Your API key is sent only in the secure HTTP headers of these requests to authorize your logs with the platform.
+## 2. Data Sent to NihongoTracker
+The extension talks to the official NihongoTracker server (`https://nihongotracker.app`). Requests carry your API key in an HTTP header once you have saved one.
 
-## 3. Third-Party Services
-Your logs are sent only to NihongoTracker. For information on how your data is handled on their platform, please refer to the official [NihongoTracker Privacy Policy](https://nihongotracker.app/privacy).
+**Logs**, only when you send them (Send, Send All, Direct Send, the right-click menu, the video and playlist loggers) or when you have turned on an automatic option (end-of-day send, video auto-send, Trakt auto mode). A log that could not be sent stays on your device and may be retried. Logs contain:
 
-To identify what you watched or read, the extension also makes lookup requests to the services below. None of them receive your NihongoTracker API key or your logs.
+* Log type, title or description, date, duration, characters, pages, episodes, volume and whether it is private. For a mokuro volume opened from disk, the title comes from its file and folder names.
+* For videos, the YouTube channel (ID, name and, when known, image and description). For matched books, manga or anime, the catalogue entry (IDs, titles, cover).
+* For bulk playlist logs, an ID grouping the batch and the playlist's title.
+* For highlighted-text logs, the page title and the page address **without** its query string or fragment (for local files, the file name only), and the number of Japanese characters. The selected text itself is not sent.
 
-* **YouTube** (`youtube.com`): while you are on YouTube, the extension may request the page of the video or channel you are viewing to read its title, channel, and duration.
-* **Trakt** (`api.trakt.tv`), only if you enable the Stremio integration: the extension signs in with the Trakt application credentials you provide and reads your watched history. Those credentials and the resulting access tokens are stored locally on your device.
-* **AniList** (`graphql.anilist.co`), **arm** (`arm.haglund.dev`), and **ani.zip** (`api.ani.zip`), only if you enable the Stremio integration: the extension sends the public database identifiers (TVDB, TMDB, IMDb, or AniList IDs) of the shows and movies in your Trakt history to match them to the correct entry. No account information is sent.
+**Lookups**, needed to show or match your data:
 
-These services can see your IP address and the identifiers requested, as with any web request, and are governed by their own privacy policies.
+* Checking your API key and getting your username.
+* Your stats and profile for the popup and dashboard, with your time zone.
+* Your past logs of a linked book or manga, to show its history in the reader dashboard.
+* Media searches: what you type in a search box (pre-filled with the title you are matching) and, with the Stremio integration, the titles and catalogue IDs of the shows and movies in your Trakt history.
+* The address of a YouTube video you log from the right-click menu.
+* The ID of a YouTube playlist when you open the playlist logger on it, to list its videos.
 
-## 4. Contact
-For questions regarding this policy or to inspect the open-source code, please visit our repository: [GitHub Repository](https://github.com/rotero08/NihongoAutoTracker)
+For how NihongoTracker handles this data, see the [NihongoTracker Privacy Policy](https://nihongotracker.app/privacy).
+
+## 3. Other Services
+None of these receive your NihongoTracker API key or your logs.
+
+* **Websites you read:** characters are counted inside your browser; the text of a page never leaves it. On Pixiv novel pages, the extension asks Pixiv itself for the text of the novel you are reading, in order to count it. That request is made from the page with your Pixiv sign-in, like the page's own requests; the text is only counted, never stored or sent on.
+* **YouTube** (`youtube.com`): while you are on YouTube, the extension may load YouTube pages (the video, playlist or channel you are viewing or logging) to read titles, channels and durations.
+* **Trakt** (`api.trakt.tv`), only if you enable the Stremio integration: the extension signs in with the Trakt application credentials you provide and reads your watch history.
+* **AniList** (`graphql.anilist.co`), **arm** (`arm.haglund.dev`) and **ani.zip** (`api.ani.zip`), only with the Stremio integration: they receive the public database IDs (TVDB, TMDB, IMDb or AniList) of the shows in your Trakt history, to match them to the correct entry. No account information is sent.
+* **Cover images** of search results and matched titles are loaded from the image addresses in those results (for example AniList's servers).
+
+Like any web request, these show your IP address and what was asked for, and are covered by each service's own privacy policy.
+
+## 4. Your Choices
+* Automatic sending is optional; without it, nothing is logged until you send it.
+* You can block the reading timer on any site, switch each supported reader off, and clear the queue or history.
+* Removing your API key in the settings stops it being sent. Uninstalling the extension deletes everything it stored.
+
+## 5. Contact
+For questions about this policy, or to read the source code, visit the [GitHub Repository](https://github.com/rotero08/NihongoAutoTracker).

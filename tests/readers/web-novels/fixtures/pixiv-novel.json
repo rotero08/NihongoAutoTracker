@@ -1,0 +1,14 @@
+{
+  "error": false,
+  "message": "",
+  "body": {
+    "id": "4242",
+    "title": "朝の物語",
+    "userName": "筆者",
+    "language": "ja",
+    "xRestrict": 0,
+    "pageCount": 3,
+    "seriesNavData": { "seriesType": "novel", "seriesId": 777, "title": "連作", "order": 3 },
+    "content": "一章　朝\n鳥が鳴いた。\n[pixivimage:123456-1]\n[uploadedimage:99]\n[newpage]\n[chapter:二章　川]\n橋を[[rb:渡 > わた]]った。\n川は静かだった。\n[newpage]\n[b:終わり]。[jump:1]\n[[jumpuri:次の話 > https://www.pixiv.net/novel/show.php?id=1]]へ"
+  }
+}

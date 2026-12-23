@@ -27,6 +27,9 @@ const TOTAL_ATTR = 'data-nt-ttu-total';
 
 let _liveExplored: number | null = null;
 let _liveTotal: number | null = null;
+/** The page the live position was read on: another book's value is stale. */
+let _liveStamp = '';
+const pageStamp = () => window.location.pathname + window.location.search;
 let _started = false;
 let _injected = false;
 let _pageChangeHandler: ((e: Event) => void) | null = null;
@@ -37,17 +40,22 @@ function num(v: any, positive: boolean): number | null {
 }
 
 function onPageChange(e: Event) {
+    let explored: number | null = null;
+    let readable = false;
     try {
         const d: any = (e as CustomEvent).detail;
         if (d) {
-            const ex = num(d.exploredCharCount, false);
-            if (ex != null) _liveExplored = ex;
+            readable = true;
+            explored = num(d.exploredCharCount, false);
             const tot = num(d.bookCharCount, true);
             if (tot != null) _liveTotal = tot;
         }
     } catch {
         // Detail not readable in this browser — the attribute fallback covers it.
     }
+    if (explored != null) _liveExplored = explored;
+    // A position of this page (or a hidden detail, which the bridge mirrors).
+    if (explored != null || !readable) _liveStamp = pageStamp();
 }
 
 /** Start the live reader: direct event listener + injected bridge fallback.
@@ -70,6 +78,17 @@ export function initTtuLive(onUpdate?: () => void): void {
     void injectTtuLiveBridge();
 }
 
+/** A different book: a position read on another page is not its position. */
+export function resetTtuLive(): void {
+    // Already read on this page: it is the new book's.
+    if (_liveStamp === pageStamp()) return;
+    _liveExplored = null;
+    _liveTotal = null;
+    _liveStamp = '';
+    document.documentElement.removeAttribute(EXPLORED_ATTR);
+    document.documentElement.removeAttribute(TOTAL_ATTR);
+}
+
 export function disposeTtuLive(): void {
     if (_pageChangeHandler) {
         try { document.removeEventListener('ttsu:page.change', _pageChangeHandler, true); } catch { /* noop */ }
@@ -79,11 +98,16 @@ export function disposeTtuLive(): void {
     _injected = false;
     _liveExplored = null;
     _liveTotal = null;
+    _liveStamp = '';
 }
+
+/* Chromium lets only these pages load the bridge (wxt.config.ts); elsewhere the
+ * event's detail, which it can read, is enough. */
+const BRIDGE_HOSTS = ['reader.ttsu.app', 'app.yatsu.moe'];
 
 /** Inject the MAIN-world bridge once (fallback path only). */
 export async function injectTtuLiveBridge(): Promise<void> {
-    if (_injected) return;
+    if (_injected || (import.meta.env.BROWSER !== 'firefox' && !BRIDGE_HOSTS.includes(window.location.hostname))) return;
     _injected = true;
     try {
         await injectScript('/ttu-live-bridge.js', { keepInDom: true });
@@ -100,8 +124,9 @@ function readAttr(name: string, positive: boolean): number | null {
 
 /** Live whole-book explored char count (direct read preferred, attr fallback). */
 export function readTtuLiveExplored(): number | null {
-    if (_liveExplored != null) return _liveExplored;
-    return readAttr(EXPLORED_ATTR, false);
+    // Read on another page (the previous book): stale.
+    if (_liveStamp && _liveStamp !== pageStamp()) return null;
+    return _liveExplored ?? readAttr(EXPLORED_ATTR, false);
 }
 
 /** Live whole-book total char count. */

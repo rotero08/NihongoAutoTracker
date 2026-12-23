@@ -3,11 +3,23 @@
   /**
    * ── Stremio Tab Settings ────────────────────────────────────────────────────
    * Connects and synchronises Stremio watched history using Trakt synchronization.
+   * Every change is saved as it is made.
    */
 
   import { onDestroy, onMount } from "svelte";
   import { configStorage } from "@/lib/storage/config";
-  import { importStremioFromTrakt, pollTraktDeviceAuth, startTraktDeviceAuth } from "@/lib/api/trakt";
+  import { patchConfig } from "@/lib/api/nihongotracker";
+  import {
+    cancelTraktDeviceAuth,
+    disconnectTrakt,
+    getPendingTraktAuth,
+    pollTraktDeviceAuth,
+    startTraktDeviceAuth,
+    type PendingTraktAuth,
+    type StremioImportResult,
+  } from "@/lib/api/trakt";
+  import { bg } from "@/lib/messaging/client";
+  import type { TrackerConfig } from "@/lib/types";
   import { stepValue } from "@/lib/utils/math";
 
   interface Props {
@@ -23,16 +35,13 @@
   let queueMode = $state<"queue" | "auto">("queue");
   let pollMinutes = $state(5);
   let japaneseOnly = $state(true);
-  let userCode = $state("");
-  let verificationUrl = $state("https://trakt.tv/activate");
-  let deviceCode = $state("");
-  let authPending = $state(false);
+  let pending = $state<PendingTraktAuth | null>(null);
   let isImporting = $state(false);
-  let pollTimer: any;
+  let pollTimer: ReturnType<typeof setInterval> | undefined;
+  let checking = false;
   const isConnected = $derived(enabled && tokenSet);
 
-  async function load() {
-    const cfg = (await configStorage.getValue()) as any;
+  function apply(cfg: TrackerConfig) {
     enabled = cfg.stremioEnabled === true;
     clientId = cfg.traktClientId || "";
     clientSecret = cfg.traktClientSecret || "";
@@ -42,38 +51,64 @@
     japaneseOnly = cfg.stremioJapaneseOnly !== false;
   }
 
-  async function save(options?: { silent?: boolean }) {
-    const cfg = (await configStorage.getValue()) as any;
-    const wasEnabled = cfg.stremioEnabled === true;
+  async function load() {
+    apply(await configStorage.getValue());
+    // A sign-in started before the tab was closed is picked up again.
+    const waiting = await getPendingTraktAuth();
+    if (waiting) {
+      resume(waiting);
+      await checkAuth();
+    }
+  }
+
+  async function save(announce = true) {
+    const cfg = await configStorage.getValue();
+    const id = clientId.trim();
+    // Tokens belong to the Trakt app that issued them.
+    if (id !== (cfg.traktClientId ?? "")) {
+      finishAuth();
+      await disconnectTrakt();
+      tokenSet = false;
+    }
     const activatedAt =
-      enabled && (!wasEnabled || !cfg.stremioActivatedAt)
+      enabled && (cfg.stremioEnabled !== true || !cfg.stremioActivatedAt)
         ? new Date().toISOString()
         : cfg.stremioActivatedAt;
-    await configStorage.setValue({
-      ...cfg,
+    await patchConfig({
       stremioEnabled: enabled,
-      traktClientId: clientId.trim(),
-      traktClientSecret: clientSecret.trim() || cfg.traktClientSecret,
+      traktClientId: id || null,
+      // Saved as typed: emptying the field removes the secret.
+      traktClientSecret: clientSecret.trim() || null,
       stremioQueueMode: queueMode,
-      stremioPollMinutes: Math.max(1, Number(pollMinutes || 5)),
+      stremioPollMinutes: Math.max(1, Math.round(Number(pollMinutes) || 5)),
       stremioJapaneseOnly: japaneseOnly,
-      stremioActivatedAt: activatedAt,
+      stremioActivatedAt: activatedAt ?? null,
     });
-    if (!options?.silent) {
-      onStatus("✓ Stremio settings saved");
-    }
+    if (announce) onStatus("✓ Stremio settings saved");
+  }
+
+  const saveNow = () => save().catch((error) => onStatus(error.message, true));
+
+  function stepPoll(direction: "up" | "down") {
+    pollMinutes = stepValue(pollMinutes, direction);
+    saveNow();
+  }
+
+  function resume(auth: PendingTraktAuth) {
+    clearInterval(pollTimer);
+    pending = auth;
+    pollTimer = setInterval(checkAuth, Math.max(5, auth.interval) * 1000);
+  }
+
+  function finishAuth() {
+    clearInterval(pollTimer);
+    pending = null;
   }
 
   async function startAuth() {
     try {
-      await save({ silent: true });
-      const auth = await startTraktDeviceAuth();
-      userCode = auth.userCode;
-      verificationUrl = auth.verificationUrl;
-      deviceCode = auth.deviceCode;
-      authPending = true;
-      clearInterval(pollTimer);
-      pollTimer = setInterval(checkAuth, Math.max(5000, auth.interval * 1000));
+      await save(false);
+      resume(await startTraktDeviceAuth());
       onStatus("✓ Trakt code created");
     } catch (error: any) {
       onStatus(error.message, true);
@@ -81,30 +116,61 @@
   }
 
   async function checkAuth() {
-    if (!deviceCode) return;
+    const auth = pending;
+    if (!auth || checking) return;
+    checking = true;
     try {
-      const state = await pollTraktDeviceAuth(deviceCode);
-      if (state === "authorized") {
-        clearInterval(pollTimer);
-        authPending = false;
+      if (Date.now() >= auth.expiresAt) {
+        finishAuth();
+        await cancelTraktDeviceAuth();
+        onStatus("The Trakt code expired. Authorize Trakt again.", true);
+      } else if ((await pollTraktDeviceAuth(auth.deviceCode)) === "authorized") {
+        finishAuth();
         tokenSet = true;
-        userCode = "";
         onStatus("✓ Trakt authorized");
       }
     } catch (error: any) {
-      clearInterval(pollTimer);
-      authPending = false;
+      finishAuth();
+      // Another settings tab may have completed this sign-in first.
+      if ((await configStorage.getValue()).traktAccessToken) tokenSet = true;
+      else onStatus(error.message, true);
+    } finally {
+      checking = false;
+    }
+  }
+
+  async function cancelAuth() {
+    finishAuth();
+    await cancelTraktDeviceAuth();
+  }
+
+  async function disconnect() {
+    finishAuth();
+    try {
+      await disconnectTrakt();
+      tokenSet = false;
+      onStatus("✓ Trakt disconnected");
+    } catch (error: any) {
       onStatus(error.message, true);
     }
+  }
+
+  function importSummary(result: StremioImportResult): string {
+    const parts = [`Checked ${result.checked}`, `${result.imported} new`, `${result.filteredOut} filtered`];
+    if (result.sent) parts.push(`${result.sent} sent`);
+    if (result.failed) parts.push(`${result.failed} failed (kept in the queue)`);
+    if (result.unresolved) parts.push(`${result.unresolved} not looked up yet (will retry)`);
+    return `✓ ${parts.join(", ")}`;
   }
 
   async function importNow() {
     isImporting = true;
     try {
-      await save({ silent: true });
-      // An explicit import always downloads the history, even if Trakt reports nothing new.
-      const result = await importStremioFromTrakt({ force: true });
-      onStatus(`✓ Checked ${result.checked}, queued ${result.imported}, filtered ${result.filteredOut}`);
+      await save(false);
+      // Run by the background; an explicit import downloads the history even if nothing looks new.
+      const reply = await bg({ action: "TRAKT_IMPORT" });
+      if (!reply.ok) throw new Error(reply.error);
+      onStatus(importSummary(reply.result));
     } catch (error: any) {
       onStatus(error.message, true);
     } finally {
@@ -112,15 +178,20 @@
     }
   }
 
-  onMount(load);
-  onDestroy(() => clearInterval(pollTimer));
+  let unwatch: (() => void) | undefined;
+  onMount(() => {
+    load().catch((error) => onStatus(error.message, true));
+    // The background drops tokens Trakt no longer accepts.
+    unwatch = configStorage.watch((cfg) => (tokenSet = Boolean(cfg?.traktAccessToken)));
+  });
+  onDestroy(() => {
+    clearInterval(pollTimer);
+    unwatch?.();
+  });
 </script>
 
 <div class="tab-head">
   <h2>Stremio</h2>
-  <div class="tab-actions">
-    <button class="btn btn-amber btn-sm" onclick={() => save()}>Save</button>
-  </div>
 </div>
 
 <p class="hint">
@@ -136,8 +207,10 @@
     <div class="stremio-status-desc">
       {#if isConnected}
         Polling watched history every {Math.max(1, Number(pollMinutes || 5))}m
+      {:else if pending}
+        Waiting for the code to be entered on trakt.tv
       {:else if enabled}
-        Enter your Client ID, save, and click Authorize Trakt
+        Enter your Client ID and click Authorize Trakt
       {:else}
         Enable Stremio integration above to begin
       {/if}
@@ -147,7 +220,7 @@
 
 <div class="field">
   <label class="toggle">
-    <input type="checkbox" class="toggle-chk" bind:checked={enabled} onchange={() => save()} />
+    <input type="checkbox" class="toggle-chk" bind:checked={enabled} onchange={saveNow} />
     <span class="toggle-track"><span class="toggle-thumb"></span></span>
     Enable Stremio via Trakt
   </label>
@@ -167,22 +240,22 @@
 
   <div class="field">
     <label for="trakt-client-id">Trakt Client ID</label>
-    <input id="trakt-client-id" class="input" bind:value={clientId} placeholder="Paste your Trakt client ID" />
+    <input id="trakt-client-id" class="input" bind:value={clientId} onchange={saveNow} placeholder="Paste your Trakt client ID" />
   </div>
   <div class="field">
     <label for="trakt-client-secret">Trakt Client Secret (older apps only)</label>
-    <input id="trakt-client-secret" class="input" type="password" bind:value={clientSecret} placeholder={tokenSet ? "Leave blank to keep saved secret" : "Leave blank if Trakt shows \"Not issued\""} />
+    <input id="trakt-client-secret" class="input" type="password" bind:value={clientSecret} onchange={saveNow} placeholder={'Leave blank if Trakt shows "Not issued"'} />
   </div>
 
   <div class="field">
     <div style="font-size: 12px; font-weight: 700; margin-bottom: 8px;">When Trakt finds a watched episode</div>
     <div class="thresh-row">
       <label class="thresh-opt">
-        <input type="radio" bind:group={queueMode} value="queue" />
+        <input type="radio" bind:group={queueMode} value="queue" onchange={saveNow} />
         Add to queue
       </label>
       <label class="thresh-opt">
-        <input type="radio" bind:group={queueMode} value="auto" />
+        <input type="radio" bind:group={queueMode} value="auto" onchange={saveNow} />
         Send automatically
       </label>
     </div>
@@ -192,12 +265,12 @@
     <div>
       <label for="stremio-poll-minutes">Poll every minutes</label>
       <div class="thresh-spinner">
-        <input id="stremio-poll-minutes" class="input" type="number" min="1" bind:value={pollMinutes} />
+        <input id="stremio-poll-minutes" class="input" type="number" min="1" bind:value={pollMinutes} onchange={saveNow} />
         <div class="thresh-spin-btns">
-          <button type="button" class="thresh-spin-up" onclick={() => { pollMinutes = stepValue(pollMinutes, 'up'); }} aria-label="Increment poll minutes" title="Increment">
+          <button type="button" class="thresh-spin-up" onclick={() => stepPoll('up')} aria-label="Increment poll minutes" title="Increment">
             <svg viewBox="0 0 10 6" aria-hidden="true"><polyline points="1,5 5,1 9,5" /></svg>
           </button>
-          <button type="button" class="thresh-spin-dn" onclick={() => { pollMinutes = stepValue(pollMinutes, 'down'); }} aria-label="Decrement poll minutes" title="Decrement">
+          <button type="button" class="thresh-spin-dn" onclick={() => stepPoll('down')} aria-label="Decrement poll minutes" title="Decrement">
             <svg viewBox="0 0 10 6" aria-hidden="true"><polyline points="1,1 5,5 9,1" /></svg>
           </button>
         </div>
@@ -207,25 +280,29 @@
 
   <div class="field">
     <label class="toggle">
-      <input type="checkbox" class="toggle-chk" bind:checked={japaneseOnly} />
+      <input type="checkbox" class="toggle-chk" bind:checked={japaneseOnly} onchange={saveNow} />
       <span class="toggle-track"><span class="toggle-thumb"></span></span>
       Only import Japanese-original media
     </label>
   </div>
 
   <div class="field" style="display:flex; gap: 8px; align-items:center; flex-wrap:wrap;">
-    <button class="btn btn-ghost btn-sm" onclick={startAuth}>Authorize Trakt</button>
-    <button class="btn btn-ghost btn-sm" onclick={importNow} disabled={isImporting || !tokenSet}>
+    <button class="btn btn-ghost btn-sm" onclick={startAuth} disabled={!clientId.trim()}>Authorize Trakt</button>
+    <button class="btn btn-ghost btn-sm" onclick={importNow} disabled={isImporting || !isConnected}>
       {isImporting ? "Checking..." : "Import Now"}
     </button>
+    {#if tokenSet}
+      <button class="btn btn-ghost btn-sm" onclick={disconnect}>Disconnect Trakt</button>
+    {/if}
     <span style="font-size:11px; color: var(--color-text-muted);">
       Trakt connection: {tokenSet ? "authorized" : "not authorized"}
     </span>
   </div>
 
-  {#if userCode}
+  {#if pending}
     <div class="info-box">
-      Open <a href={verificationUrl} target="_blank" rel="noreferrer" style="color: var(--color-accent);">trakt.tv/activate</a> and enter <strong>{userCode}</strong>.
+      Open <a href={pending.verificationUrl} target="_blank" rel="noreferrer" style="color: var(--color-accent);">{pending.verificationUrl.replace(/^https?:\/\//, "")}</a> and enter <strong>{pending.userCode}</strong>.
+      <button class="btn btn-ghost btn-sm" style="margin-left: 8px;" onclick={cancelAuth}>Cancel</button>
     </div>
   {/if}
 </div>

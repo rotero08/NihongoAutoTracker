@@ -1,11 +1,11 @@
 <!--
   ── ApiKeyTab.svelte ─────────────────────────────────────────────────────────
-  Settings tab for configuring the NihongoTracker API key.
-  Matches the original settings/index.html #tab-api section exactly.
+  Settings tab for the NihongoTracker API key: save it, see which account it
+  belongs to, test the connection, or disconnect.
 -->
 <script lang="ts">
   import { configStorage } from "@/lib/storage/config";
-  import { verifyApiKey, fetchAndCacheUserStats } from "@/lib/api/nihongotracker";
+  import { connectApiKey, fetchAndCacheUserStats } from "@/lib/api/nihongotracker";
 
   interface Props {
     onStatus: (msg: string, err?: boolean) => void;
@@ -13,46 +13,59 @@
   let { onStatus }: Props = $props();
 
   let apiKey = $state("");
+  let savedKey = $state("");
+  let username = $state("");
+  let error = $state("");
   let showKey = $state(false);
-  let statusText = $state("");
-  let statusOk = $state(false);
+  let checkingKey = $state<string | null>(null);
+  let confirmingDisconnect = $state(false);
 
   export async function load() {
-    const cfg = (await configStorage.getValue()) as any;
-    apiKey = cfg.apiKey ?? "";
-    updateStatus(apiKey);
+    const cfg = await configStorage.getValue();
+    apiKey = savedKey = cfg.apiKey ?? "";
+    username = cfg.username ?? "";
+    // A key saved while NihongoTracker was unreachable is checked now.
+    if (savedKey && !username) await connect(savedKey);
   }
 
-  function updateStatus(key: string) {
-    statusText = key ? "● Key is configured" : "○ No key set";
-    statusOk = !!key;
-  }
-
-  async function save() {
-    const trimmedKey = apiKey.trim();
-    const cfg = (await configStorage.getValue()) as any;
-    
-    // Save API key
-    await configStorage.setValue({ ...cfg, apiKey: trimmedKey });
-    updateStatus(trimmedKey);
-    onStatus("✓ API Key Saved");
-
-    if (trimmedKey) {
-      try {
-        const res = await verifyApiKey(trimmedKey);
-        if (res.success && res.username) {
-          const freshCfg = (await configStorage.getValue()) as any;
-          await configStorage.setValue({
-            ...freshCfg,
-            username: res.username,
-            userStatsCache: res.stats
-          });
-          await fetchAndCacheUserStats(res.username);
-        }
-      } catch (e) {
-        console.error("Auto key verification failed:", e);
+  /** Save the key (when it changed) and check which account it belongs to. */
+  async function connect(key: string) {
+    if (checkingKey === key) return;
+    checkingKey = key;
+    error = "";
+    if (key !== savedKey) username = "";
+    savedKey = key;
+    try {
+      const result = await connectApiKey(key);
+      // A newer key was entered while this one was being checked.
+      if (savedKey !== key) return;
+      username = result.username ?? "";
+      error = result.error ?? "";
+      if (result.error) onStatus(result.error, true);
+      else if (result.username) {
+        onStatus(`✓ Connected as @${result.username}`);
+        fetchAndCacheUserStats(result.username);
       }
+    } catch (err: any) {
+      error = err.message;
+      onStatus(err.message, true);
+    } finally {
+      if (checkingKey === key) checkingKey = null;
     }
+  }
+
+  const save = () => connect(apiKey.trim());
+
+  async function disconnect() {
+    if (!confirmingDisconnect) {
+      confirmingDisconnect = true;
+      setTimeout(() => (confirmingDisconnect = false), 4000);
+      return;
+    }
+    confirmingDisconnect = false;
+    apiKey = "";
+    await connect("");
+    if (!error) onStatus("✓ API key removed");
   }
 
   load();
@@ -113,19 +126,47 @@
   <div
     id="api-status"
     class="api-status"
-    class:ok={statusOk}
-    style={statusOk ? "" : "color: var(--color-error) !important;"}
+    class:ok={!!username && checkingKey === null}
+    class:err={checkingKey === null && (!!error || !savedKey)}
+    aria-live="polite"
   >
-    {statusText}
+    {#if checkingKey !== null}
+      Checking…
+    {:else if error}
+      ✕ {error}
+    {:else if username}
+      ● Connected as @{username}
+    {:else if savedKey}
+      ● Key saved, not checked yet
+    {:else}
+      ○ No key set
+    {/if}
   </div>
 </div>
 
-<button id="save-api-btn" class="btn btn-amber" onclick={save}
-  >Save API Key</button
->
+<div class="actions">
+  <button id="save-api-btn" class="btn btn-amber" onclick={save}>Save API Key</button>
+  <button class="btn btn-ghost" onclick={() => connect(savedKey)} disabled={!savedKey || checkingKey !== null}>
+    Test connection
+  </button>
+  <button class="btn btn-ghost" onclick={disconnect} disabled={!savedKey}>
+    {confirmingDisconnect ? "Click again to disconnect" : "Disconnect"}
+  </button>
+</div>
+
+<p class="hint note">Disconnecting removes the key and the cached stats. Queued logs are kept.</p>
 
 <style>
   .api-status.ok {
     color: var(--color-api-green) !important;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .note {
+    margin-top: 12px;
+    font-size: 12px;
   }
 </style>

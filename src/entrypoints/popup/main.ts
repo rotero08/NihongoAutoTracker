@@ -13,12 +13,11 @@ import { mount } from 'svelte';
 import App from './App.svelte';
 
 /* ── Dev-mode mock data injection ─────────────────────────────────────────── */
+/* Only reached under `import.meta.env.DEV`, so none of it is in a release build.
+   Each variable is named on its own: reading `import.meta.env` as a whole would
+   embed every VITE_ value of `.env` in the bundle. */
 async function injectMockData() {
-  const isDev = typeof import.meta.env !== 'undefined' && import.meta.env.DEV;
-  const mockDataEnabled = typeof import.meta.env !== 'undefined' && import.meta.env.VITE_MOCK_DATA === 'true';
-  const ntApiKey = typeof import.meta.env !== 'undefined' ? import.meta.env.VITE_NT_API_KEY : undefined;
-
-  if (isDev && mockDataEnabled) {
+  if (import.meta.env.VITE_MOCK_DATA === 'true') {
     // Read both queues in parallel to save storage IPC round-trip latency
     const [existingVideo, existingReading, existingStremio] = await Promise.all([
       videoQueueStorage.getValue(),
@@ -40,10 +39,10 @@ async function injectMockData() {
   }
 
   /* Pre-populate API key from env if not set */
-  if (isDev && ntApiKey) {
+  if (import.meta.env.VITE_NT_API_KEY) {
     const cfg = await configStorage.getValue();
     if (!cfg?.apiKey) {
-      await configStorage.setValue({ ...cfg, apiKey: ntApiKey });
+      await configStorage.setValue({ ...cfg, apiKey: import.meta.env.VITE_NT_API_KEY });
     }
   }
 }
@@ -53,8 +52,8 @@ async function injectMockData() {
 mount(App, { target: document.getElementById('app')! });
 
 // Run development mock data injection asynchronously so it doesn't block the critical mounting path
-const isDev = typeof import.meta.env !== 'undefined' && import.meta.env.DEV;
-if (isDev) {
+if (import.meta.env.DEV) {
   injectMockData().catch((err) => {
+    console.warn('[NAT DEV] Mock data injection failed', err);
   });
 }

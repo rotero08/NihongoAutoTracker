@@ -12,13 +12,17 @@
  *   TV / movie → NihongoTracker's TMDB-keyed entries (`s<id>` / `m<id>`)
  *
  * Title search is the fallback, and only an exact title is accepted. The one
- * exception is anime that Trakt itself tags as anime: AniList names seasons
- * ("… 2nd Season") differently enough that the top hit is the best available.
+ * exception is anime that Trakt itself tags as anime: AniList names titles
+ * differently enough that the top hit is the best available. Later seasons are
+ * matched only by a title that names the season, never by the series title.
+ *
+ * A lookup that fails (outage, rate limit) throws, so the import retries the
+ * item instead of guessing.
  */
 
 import { fetchAniListMedia, resolveSequelCascade } from '@/lib/api/anilist';
 import { resolveAnimeEpisode, resolveAnimeMovie } from '@/lib/api/anime-mapping';
-import { fetchMediaById, searchMedia, type MediaSearchResult } from '@/lib/api/nihongotracker';
+import { fetchMediaById, isTemporaryFailure, searchMedia, type MediaSearchResult } from '@/lib/api/nihongotracker';
 import { addDebugLog } from '@/lib/storage/debug';
 import type { AnimeMediaData, WatchLogType } from '@/lib/types';
 import { normalizeLogType, toSearchType, type WatchSearchType } from '@/lib/utils/media-type';
@@ -26,6 +30,8 @@ import { normalizeLogType, toSearchType, type WatchSearchType } from '@/lib/util
 /* ── Trakt payload shapes (the fields this module reads) ──────────────────── */
 
 interface TraktIds {
+  trakt?: number | null;
+  slug?: string | null;
   tvdb?: number | null;
   tmdb?: number | null;
   imdb?: string | null;
@@ -75,8 +81,12 @@ const positiveInt = (value: unknown): number | undefined => {
   return Number.isInteger(n) && n > 0 ? n : undefined;
 };
 
-const isTaggedAnime = (media: TraktMedia | undefined): boolean =>
-  Array.isArray(media?.genres) && media.genres.some((genre) => String(genre).toLowerCase() === 'anime');
+const hasGenre = (media: TraktMedia | undefined, wanted: string[]): boolean =>
+  Array.isArray(media?.genres) && media.genres.some((genre) => wanted.includes(String(genre).toLowerCase()));
+
+const isTaggedAnime = (media: TraktMedia | undefined): boolean => hasGenre(media, ['anime']);
+/** Anime, or animation that may be anime: only the id mapping can tell which entry it is. */
+const isAnimation = (media: TraktMedia | undefined): boolean => hasGenre(media, ['anime', 'animation']);
 
 function toMediaData(media: MediaSearchResult, type: WatchLogType): AnimeMediaData {
   return {
@@ -100,17 +110,37 @@ export function normalizeTitle(value: unknown): string {
     .toLowerCase()
     .normalize('NFKD')
     .replace(/[̀-ͯ]/g, '')
-    .replace(/[^\p{L}\p{N}]+/gu, '');
+    // Kana voicing marks are part of the letter (か is not が), so they stay.
+    .replace(/[^\p{L}\p{N}\u3099\u309a]+/gu, '')
+    .normalize('NFC');
 }
 
+const titlesOf = (media: MediaSearchResult): string[] => [
+  media.contentTitleNative,
+  media.contentTitleEnglish,
+  media.contentTitleRomaji,
+  ...(Array.isArray(media.synonyms) ? media.synonyms : []),
+].filter((title): title is string => typeof title === 'string' && title.length > 0);
+
 function hasExactTitle(media: MediaSearchResult, wanted: string[]): boolean {
-  const titles = [
-    media.contentTitleNative,
-    media.contentTitleEnglish,
-    media.contentTitleRomaji,
-    ...(Array.isArray(media.synonyms) ? media.synonyms : []),
-  ].map(normalizeTitle).filter(Boolean);
-  return titles.some((title) => wanted.includes(title));
+  return titlesOf(media).map(normalizeTitle).filter(Boolean).some((title) => wanted.includes(title));
+}
+
+const ORDINAL_WORDS = ['', 'first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth'];
+const ROMAN = ['', '', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'];
+
+/** Whether a title names season `n` of its series: "Season 2", "2nd Season", "第2期", "II", a trailing "2". */
+export function namesSeason(title: string, n: number): boolean {
+  const t = title.normalize('NFKC');
+  const patterns = [
+    `(?:season|シーズン)\\s*${n}(?!\\d)`,
+    `(?<!\\d)${n}(?:st|nd|rd|th)\\s+season`,
+    ...(ORDINAL_WORDS[n] ? [`${ORDINAL_WORDS[n]}\\s+season`] : []),
+    `(?<!\\d)${n}\\s*期`,
+    `\\s${n}[\\s!?.]*$`,
+    ...(ROMAN[n] ? [`\\s${ROMAN[n]}(?![\\p{L}\\p{N}])`] : []),
+  ];
+  return new RegExp(patterns.join('|'), 'iu').test(t);
 }
 
 /**
@@ -149,6 +179,8 @@ async function findCatalogueMedia(
       // A miss is final: whatever a title search finds would be a different production.
       return byId ? toMediaData(byId, type) : undefined;
     } catch (err) {
+      // An outage is not a miss: the item is retried rather than matched by title.
+      if (isTemporaryFailure(err)) throw err;
       await addDebugLog('WARN', 'Stremio', `Catalogue lookup failed for ${type} ${tmdbId}; falling back to its title`, err);
     }
   }
@@ -157,29 +189,57 @@ async function findCatalogueMedia(
   return byTitle ? toMediaData(byTitle, type) : undefined;
 }
 
+const RECAP_TITLE = /\b(recap|summary|review)\b|総集編/i;
+
+const sameShow = (a: TraktMedia | undefined, b: TraktMedia | undefined): boolean =>
+  a?.ids?.trakt && b?.ids?.trakt ? a.ids.trakt === b.ids.trakt : !!a?.title && a.title === b?.title;
+
 /**
  * Recap episodes are numbered by TV databases but are not episodes on AniList.
  * When counting episodes ourselves (no per-episode mapping), every recap watched
- * earlier in the same show shifts the number down by one.
+ * earlier in the same season shifts the number down by one; for an absolute
+ * number, those of earlier seasons count too.
  */
-function adjustEpisodeForRecaps(history: TraktHistoryItem[], current: TraktHistoryItem, episode: number): number {
-  const showTitle = current.show?.title;
-  if (!showTitle) return episode;
-
+function adjustEpisodeForRecaps(
+  history: TraktHistoryItem[],
+  current: TraktHistoryItem,
+  episode: number,
+  absolute = false,
+): number {
+  const season = current.episode?.season ?? 1;
   const watchedAt = new Date(current.watched_at).getTime();
   const recapsBefore = history.filter((item) => {
-    if (item.type !== 'episode' || item.show?.title !== showTitle) return false;
+    if (item.type !== 'episode' || !sameShow(item.show, current.show)) return false;
+    const other = item.episode?.season ?? 1;
+    if (absolute ? other === 0 || other > season : other !== season) return false;
     if (new Date(item.watched_at).getTime() >= watchedAt) return false;
-    const title = (item.episode?.title || '').toLowerCase();
-    return title.includes('recap') || title.includes('summary') || title.includes('review') || title.includes('総集編');
+    return RECAP_TITLE.test(item.episode?.title || '');
   }).length;
 
   return Math.max(1, episode - recapsBefore);
 }
 
+/**
+ * A later season, found only by a title that names it: the series title means
+ * season 1, and counting this season's episode number from there is wrong.
+ */
+async function searchSeason(title: string, season: number): Promise<MediaSearchResult | undefined> {
+  const query = `${title} Season ${season}`;
+  const results = await searchMedia({ search: query, type: 'anime', perPage: 8 });
+  const exact = results.find((result) => hasExactTitle(result, [normalizeTitle(query)]));
+  if (exact) return exact;
+
+  const series = normalizeTitle(title);
+  const named = results.filter((result) => {
+    const titles = titlesOf(result);
+    return !!series && titles.some((t) => namesSeason(t, season)) && titles.some((t) => normalizeTitle(t).includes(series));
+  });
+  // The first part of a split season, when there is a choice.
+  return named.find((result) => !titlesOf(result).some((t) => /\b(part|cour)\s*\d/i.test(t))) ?? named[0];
+}
+
 async function matchAnimeByTitle(title: string, season: number, episode: number): Promise<TraktMatch | undefined> {
-  const queries = season > 1 ? [`${title} Season ${season}`, title] : [title];
-  const base = await searchByTitle(queries, 'anime', true);
+  const base = season > 1 ? await searchSeason(title, season) : await searchByTitle([title], 'anime', true);
   const baseId = Number(base?.contentId);
   if (!base || !Number.isInteger(baseId)) return undefined;
 
@@ -215,6 +275,10 @@ export async function matchTraktEpisode(
     },
     { expectAnime: taggedAnime },
   );
+  // Without the mapping, animation cannot be told apart from live action.
+  if (lookup.status === 'unknown' && isAnimation(show)) {
+    throw new Error(`Anime id mapping unavailable for "${title}"`);
+  }
 
   if (lookup.status === 'matched') {
     let anilistId = lookup.anilistId;
@@ -223,8 +287,9 @@ export async function matchTraktEpisode(
     if (!lookup.exact) {
       // Only the entry that opens the season (or the whole series) is known:
       // count forward from it, rolling over into its sequels.
-      const startEpisode = lookup.coversSeason ? number : absolute ?? number;
-      const cascade = await resolveSequelCascade(anilistId, adjustEpisodeForRecaps(history, item, startEpisode));
+      const fromAbsolute = !lookup.coversSeason && absolute !== undefined;
+      const startEpisode = adjustEpisodeForRecaps(history, item, fromAbsolute ? absolute : number, fromAbsolute);
+      const cascade = await resolveSequelCascade(anilistId, startEpisode);
       anilistId = cascade.targetId;
       matchedEpisode = cascade.targetEpisode;
     }
@@ -251,6 +316,9 @@ export async function matchTraktMovie(item: TraktHistoryItem): Promise<TraktMatc
     { imdb: movie.ids?.imdb || undefined, tmdb: tmdbId },
     { expectAnime: isTaggedAnime(movie) },
   );
+  if (lookup.status === 'unknown' && isAnimation(movie)) {
+    throw new Error(`Anime id mapping unavailable for "${movie.title ?? ''}"`);
+  }
   if (lookup.status === 'matched') {
     const mediaData = await fetchAniListMedia(lookup.anilistId);
     if (mediaData) return { logType: 'anime', mediaData };

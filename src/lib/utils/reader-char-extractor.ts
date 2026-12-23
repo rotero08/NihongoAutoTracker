@@ -1,8 +1,10 @@
 /**
  * Code for calculating the character count inside ttu and all ttu forks
- * Takes whisper ttsu sync and Jiten into account for its calculations
+ * Takes whisper ttsu sync and Jiten into account for its calculations.
+ * Only the fallback for readers without an exact position.
  */
 
+import { countReaderChars } from '@/lib/reading/count';
 
 export interface AdvancedCharData {
     current: number;
@@ -12,10 +14,15 @@ export interface AdvancedCharData {
     isLayoutDeferred?: boolean;
 }
 
-// Module-level caches to optimize execution overhead
-const ttuCharCountCache = new WeakMap<Element, number>();
+/** A block of text: the nearest block element of its text nodes, and their characters. */
+export interface TextUnit {
+    el: Element;
+    chars: number;
+}
 
-let ttuCachedNodes: Element[] = [];
+interface Box { left: number; top: number; right: number; bottom: number }
+
+let ttuCachedNodes: TextUnit[] = [];
 let ttuCachedAccumulated: number[] = [];
 
 // Module-level cache to track unique section IDs/classes/texts and assign sequential order integers on the fly
@@ -25,45 +32,124 @@ const seenSectionKeys = new Map<string, number>();
 let cachedIsVertical = false;
 let cachedIsPaginated = false;
 let cachedWritingMode = '';
+let cachedPadding = { left: 0, top: 0, right: 0, bottom: 0 };
 let lastContainer = null as Element | null;
 let lastContainerId = '';
 let isCacheValid = false;
 
 // Stopped-state cache references (Goal 3)
 let lastCachedTotal = 0;
-let lastCachedSectionIndex: number | null = null;
 
 let containerObserver: MutationObserver | null = null;
 
-// Throttled viewport trackers updated on resize
-let cachedVw = typeof window !== 'undefined' ? window.innerWidth : 1024;
-let cachedVh = typeof window !== 'undefined' ? window.innerHeight : 768;
+// Viewport size, kept up to date by a resize listener added on first use.
+let cachedVw = 1024;
+let cachedVh = 768;
+let resizeListener: (() => void) | null = null;
 
 // Reusable DOM Range to completely eliminate GC allocation spikes during search loops
 let reusableRange: Range | null = null;
 
-if (typeof window !== 'undefined') {
-    window.addEventListener('resize', () => {
-        cachedVw = window.innerWidth;
-        cachedVh = window.innerHeight;
-        isCacheValid = false; // Invalidate cache for layout recalculated positions
-    }, { passive: true });
+const SKIPPED_TAGS = new Set(['RT', 'RP', 'SVG', 'FIGCAPTION', 'NOSCRIPT', 'SCRIPT', 'STYLE', 'TEMPLATE', 'NAV', 'HEADER']);
+const BLOCK_TAGS = new Set([
+    'P', 'DIV', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE', 'SECTION', 'ARTICLE',
+    'TD', 'TH', 'DD', 'DT', 'PRE', 'FIGURE', 'UL', 'OL', 'TABLE', 'MAIN', 'BODY',
+]);
+
+/** Readings, pictures, the reader's menus and our own UI are not book text. */
+function isSkippedElement(el: Element): boolean {
+    if (SKIPPED_TAGS.has(el.tagName.toUpperCase())) return true;
+    const cl = el.classList;
+    if (cl.contains('ttu-illustration-container') || cl.contains('ttu-img-container') || cl.contains('menu') || cl.contains('nt-toast')) {
+        return true;
+    }
+    return el.id === 'nt-ttu-chrono-wrapper' || el.id === 'nt-overlay';
+}
+
+function hasSkippedAncestor(node: Node, stop: Element): boolean {
+    let el = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+    while (el && el !== stop) {
+        if (isSkippedElement(el)) return true;
+        el = el.parentElement;
+    }
+    return false;
+}
+
+function blockOf(node: Node, root: Element): Element | null {
+    let el = node.parentElement;
+    while (el && el !== root && !BLOCK_TAGS.has(el.tagName.toUpperCase())) el = el.parentElement;
+    return el && el !== root ? el : null;
 }
 
 /**
- * Robust regular expression that captures letters/numbers and placeholder symbols.
+ * The text of a container by block, in document order: every character is in
+ * exactly one block, whether the book uses paragraphs, lists or plain divs.
  */
-const JP_CHAR_PATTERN = /[\p{L}\p{N}\u3007\u25CB\u25EF\u25EF\u25CF\u25A0\u25A1]/gu;
+export function collectTextUnits(root: Element): TextUnit[] {
+    const units: TextUnit[] = [];
+    const byElement = new Map<Element, TextUnit>();
+    const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+            if (node.nodeType !== Node.ELEMENT_NODE) return NodeFilter.FILTER_ACCEPT;
+            const el = node as Element;
+            if (isSkippedElement(el)) return NodeFilter.FILTER_REJECT;
+            // Glyphs shipped as images count as one character.
+            return el.tagName === 'IMG' && el.classList.contains('gaiji') ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+        },
+    });
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const chars = node.nodeType === Node.ELEMENT_NODE ? 1 : countReaderChars(node.nodeValue ?? '');
+        if (!chars) continue;
+        const block = blockOf(node, root);
+        if (!block) continue;
+        let unit = byElement.get(block);
+        if (!unit) {
+            unit = { el: block, chars: 0 };
+            byElement.set(block, unit);
+            units.push(unit);
+        }
+        unit.chars += chars;
+    }
+    return units;
+}
 
-// [FIX:jiten] Non-global twin of JP_CHAR_PATTERN for `.test()`. A `/g` regex's
-// `.test()` is STATEFUL — it resumes from the regex's leftover `.lastIndex`
-// instead of position 0. After a prior match that left `lastIndex` at e.g. 1, a
-// `.test()` on a SINGLE-character text node (very common once furigana <ruby> and
-// the Jiten dictionary fragment paragraphs into 1-char nodes) starts past the
-// only character and wrongly reports "no Japanese here", so the node is skipped
-// and its char never counted. `.match()` is unaffected (it ignores lastIndex), so
-// only the `.test()` guard needs the stateless twin.
-const JP_CHAR_TEST = new RegExp(JP_CHAR_PATTERN.source, 'u');
+/** Characters of one element's text, without readings. */
+function countElement(el: Element): number {
+    const walker = el.ownerDocument.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let total = 0;
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        if (!hasSkippedAncestor(n, el)) total += countReaderChars(n.nodeValue ?? '');
+    }
+    return total;
+}
+
+function watchViewport() {
+    if (resizeListener || typeof window === 'undefined') return;
+    resizeListener = () => {
+        cachedVw = window.innerWidth;
+        cachedVh = window.innerHeight;
+        isCacheValid = false; // Invalidate cache for layout recalculated positions
+    };
+    resizeListener();
+    window.addEventListener('resize', resizeListener, { passive: true });
+}
+
+/**
+ * Where text counts as read once past it: the page box of a paginated reader
+ * (its side margins are not read text), else the window.
+ */
+function readBox(container: Element): Box {
+    const view = { left: 0, top: 0, right: cachedVw, bottom: cachedVh };
+    if (!cachedIsPaginated) return view;
+    const rect = container.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return view;
+    return {
+        left: Math.max(view.left, rect.left + cachedPadding.left),
+        top: Math.max(view.top, rect.top + cachedPadding.top),
+        right: Math.min(view.right, rect.right - cachedPadding.right),
+        bottom: Math.min(view.bottom, rect.bottom - cachedPadding.bottom),
+    };
+}
 
 /**
  * Single source of truth for "has this rect scrolled off the read edge?" across
@@ -71,118 +157,81 @@ const JP_CHAR_TEST = new RegExp(JP_CHAR_PATTERN.source, 'u');
  * so it allocates nothing and lets the per-character hot loop reuse one stable
  * (V8-inlinable) function instead of recreating a closure on every extract call.
  */
-function isScrolledOff(rc: DOMRect): boolean {
+function isScrolledOff(rc: DOMRect, box: Box): boolean {
     if (cachedIsVertical) {
-        if (cachedIsPaginated) return rc.bottom <= 0.5;
-        if (cachedWritingMode === 'vertical-rl') return rc.left >= (cachedVw + 0.5);
-        return rc.right <= 0.5;
+        if (cachedIsPaginated) return rc.bottom <= box.top + 0.5;
+        if (cachedWritingMode === 'vertical-lr') return rc.right <= box.left + 0.5;
+        return rc.left >= box.right - 0.5;
     }
-    if (cachedIsPaginated) return rc.right <= 0.5;
-    return rc.bottom <= 0.5;
+    if (cachedIsPaginated) return rc.right <= box.left + 0.5;
+    return rc.bottom <= box.top + 0.5;
 }
 
-/**
- * High-performance, allocation-free ancestor check to replace expensive querySelector / .closest elements.
- */
-function shouldIgnoreNode(node: Node | null): boolean {
-    let current = node;
-    while (current && current.nodeType === Node.ELEMENT_NODE) {
-        const el = current as Element;
-        const tag = el.tagName;
-        if (tag === 'RT' || tag === 'RP' || tag === 'SVG' || tag === 'FIGCAPTION' || tag === 'NOSCRIPT') {
-            return true;
-        }
-        const cl = el.classList;
-        if (cl && (cl.contains('ttu-illustration-container') || cl.contains('ttu-img-container'))) {
-            return true;
-        }
+/* EPUB section names in book order; their numbers alone would collide. */
+const SECTION_RANKS: Record<string, number> = {
+    cover: 0, fmatter: 1, titlepage: 2, caution: 3, toc: 4, prologue: 5, appendix: 15, bmatter: 20, colophon: 30, ad: 31,
+};
+const NAMED_SECTION = new RegExp(`(?:^|-)p-(${Object.keys(SECTION_RANKS).join('|')})(?:-(\\d+))?$`, 'i');
 
-        // TERMINATION GUARD: Stop walking up parent nodes once we reach paragraph/block elements
-        if (tag === 'P' || tag === 'LI' || /^(H[1-6])$/i.test(tag)) {
-            break;
-        }
+function indexFromId(id: string): number | null {
+    const named = id.match(NAMED_SECTION);
+    if (named) return SECTION_RANKS[named[1].toLowerCase()] * 10_000 + Number(named[2] ?? 0);
 
-        current = current.parentNode;
-    }
-    return false;
+    // Look specifically for paragraph index first to prevent matching the first digit of parent chapter id
+    const paragraphMatch = id.match(/paragraph-(\d+)/i);
+    if (paragraphMatch) return parseInt(paragraphMatch[1], 10);
+    const pageMatch = id.match(/(?:^|-)p-(\d+)/i);
+    if (pageMatch) return 10 * 10_000 + parseInt(pageMatch[1], 10);
+
+    // Standard sequence tracking prefixes
+    const match = id.match(/ttu-id-(?:chapter-)?(\d+)/i) ?? id.match(/(\d+)$/) ?? id.match(/(\d+)/);
+    return match ? parseInt(match[1], 10) : null;
 }
+
+const sectionContainers = (): Element[] => {
+    const containers = Array.from(document.querySelectorAll('.book-content-container'));
+    return containers.length > 0 ? containers : Array.from(document.querySelectorAll('[id^="ttu-id"], [id^="ttu-p-"]'));
+};
 
 /**
  * Calculates a sequential integer for the active section container.
  * Resolves DOM order if multiple elements exist, otherwise maps ID hashes sequentially.
  */
 function getSectionIndex(container: Element): number | null {
-    const id = container.id || '';
-
-    let containers = Array.from(document.querySelectorAll('.book-content-container'));
-    if (containers.length === 0) {
-        containers = Array.from(document.querySelectorAll('[id^="ttu-id"], [id^="ttu-p-"]'));
-    }
-
+    const containers = sectionContainers();
     if (containers.length > 1) {
         const idx = containers.indexOf(container);
-        if (idx !== -1) {
-            return idx;
-        }
+        if (idx !== -1) return idx;
     }
 
-    if (id) {
-        // Look specifically for paragraph index first to prevent matching the first digit of parent chapter id
-        const paragraphMatch = id.match(/paragraph-(\d+)/i) || id.match(/p-(\d+)/i);
-        if (paragraphMatch) {
-            const parsed = parseInt(paragraphMatch[1], 10);
-            return parsed;
-        }
-
-        // Standard sequence tracking prefixes
-        const ttuIdMatch = id.match(/ttu-id-(?:chapter-)?(\d+)/i);
-        if (ttuIdMatch) {
-            const parsed = parseInt(ttuIdMatch[1], 10);
-            return parsed;
-        }
-
-        const trailingMatch = id.match(/(\d+)$/);
-        if (trailingMatch) {
-            const parsed = parseInt(trailingMatch[1], 10);
-            return parsed;
-        }
-
-        const fallbackMatch = id.match(/\d+/);
-        if (fallbackMatch) {
-            const parsed = parseInt(fallbackMatch[0], 10);
-            return parsed;
-        }
+    if (container.id) {
+        const idx = indexFromId(container.id);
+        if (idx !== null) return idx;
     }
 
     // Approach 3 (SPA Fallback): Generate a guaranteed unique key using parent URL and first paragraph text.
     // This is crucial for single-container SPA environments like Yomiyasu where IDs are absent and class names are statically reused.
-    if (typeof window !== 'undefined') {
-        let parentUrl = '';
-        try {
-            if (window.top && window.top.location) {
-                parentUrl = window.top.location.href;
-            }
-        } catch (e) {
-            parentUrl = window.location.href;
+    let parentUrl = '';
+    try {
+        if (window.top && window.top.location) {
+            parentUrl = window.top.location.href;
         }
-
-        const firstP = container.querySelector('p, h1, h2, h3, h4, h5, h6, li');
-        const textSignature = firstP ? (firstP.textContent || '').trim().slice(0, 120) : '';
-
-        const firstChild = container.firstElementChild;
-        const childSignature = firstChild ? firstChild.tagName + '||' + firstChild.className : '';
-
-        const chapterKey = parentUrl + '||' + textSignature + '||' + childSignature;
-
-        if (!seenSectionKeys.has(chapterKey)) {
-            const nextVal = seenSectionKeys.size;
-            seenSectionKeys.set(chapterKey, nextVal);
-        }
-        const idx = seenSectionKeys.get(chapterKey) ?? 0;
-        return idx;
+    } catch {
+        parentUrl = window.location.href;
     }
 
-    return 0;
+    const firstP = container.querySelector('p, h1, h2, h3, h4, h5, h6, li');
+    const textSignature = firstP ? (firstP.textContent || '').trim().slice(0, 120) : '';
+
+    const firstChild = container.firstElementChild;
+    const childSignature = firstChild ? firstChild.tagName + '||' + firstChild.className : '';
+
+    const chapterKey = parentUrl + '||' + textSignature + '||' + childSignature;
+
+    if (!seenSectionKeys.has(chapterKey)) {
+        seenSectionKeys.set(chapterKey, seenSectionKeys.size);
+    }
+    return seenSectionKeys.get(chapterKey) ?? 0;
 }
 
 /**
@@ -286,7 +335,6 @@ export function clearExtractorCache() {
     lastContainer = null;
     lastContainerId = '';
     lastCachedTotal = 0;
-    lastCachedSectionIndex = null;
     seenSectionKeys.clear();
     if (containerObserver) {
         containerObserver.disconnect();
@@ -294,62 +342,39 @@ export function clearExtractorCache() {
     }
 }
 
+export function disposeExtractor() {
+    clearExtractorCache();
+    if (resizeListener) window.removeEventListener('resize', resizeListener);
+    resizeListener = null;
+}
+
 /**
  * Returns a map of { sectionIndex -> total chars } for EVERY section container
  * currently present in the DOM (not just the active one). Used to fill in totals
  * for sections the reader window slides past during fast scrolling, so the
  * whole-book position stays accurate even when chapters are not individually
- * settled on. Per-paragraph counts are cached (WeakMap), so re-scanning an
- * already-seen container is cheap.
+ * settled on.
  */
 export function extractAllSectionTotals(): Array<[number, number]> {
     const out: Array<[number, number]> = [];
     try {
-        let containers = Array.from(document.querySelectorAll('.book-content-container'));
-        if (containers.length === 0) {
-            containers = Array.from(document.querySelectorAll('[id^="ttu-id"], [id^="ttu-p-"]'));
-        }
-        if (containers.length === 0) return out;
-
-        for (const container of containers) {
-            const idx = getSectionIndex(container as Element);
+        for (const container of sectionContainers()) {
+            const idx = getSectionIndex(container);
             if (idx === null) continue;
-
-            const pTags = Array.from(container.querySelectorAll('p, h1, h2, h3, h4, h5, h6, li'))
-                .filter(el => (el.textContent || '').trim().length > 0);
-            if (pTags.length === 0) continue; // empty / image / not-yet-rendered
-
-            let total = 0;
-            for (const el of pTags) {
-                let count = ttuCharCountCache.get(el as Element);
-                if (count === undefined) {
-                    let text = '';
-                    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-                    let n: Node | null;
-                    while ((n = walker.nextNode())) {
-                        if (!shouldIgnoreNode(n.parentElement)) {
-                            text += n.nodeValue || '';
-                        }
-                    }
-                    const m = text.match(JP_CHAR_PATTERN);
-                    count = m ? m.length : 0;
-                    ttuCharCountCache.set(el as Element, count);
-                }
-                total += count;
-            }
+            const total = collectTextUnits(container).reduce((sum, unit) => sum + unit.chars, 0);
             if (total > 0) out.push([idx, total]);
         }
-    } catch (e) {
+    } catch {
         // Non-fatal: gap-fill is best-effort.
     }
     return out;
 }
 
 export function extractAdvancedCharCount(
-    containerSelector = '.book-content, [data-ref="container"], .reader-container, article',
-    isTimerRunning = true
+    containerSelector = '.book-content, [data-ref="container"], .reader-container, article'
 ): AdvancedCharData | null {
     try {
+        watchViewport();
         const readerContainer = document.querySelector(containerSelector) || document.body;
         const activeContainer = readerContainer.querySelector('.book-content-container') || readerContainer;
         const currentContainerId = activeContainer.id || '';
@@ -382,61 +407,45 @@ export function extractAdvancedCharCount(
                 !!readerContainer.closest('.book-reader-paginated, [data-view-mode="paginated"]') ||
                 ((colWidth !== 'auto' && colWidth !== 'none' && colWidth !== '') ||
                     (colCount !== 'auto' && colCount !== 'none' && colCount !== ''));
+
+            const outer = getComputedStyle(readerContainer);
+            cachedPadding = {
+                left: parseFloat(outer.paddingLeft) || 0,
+                top: parseFloat(outer.paddingTop) || 0,
+                right: parseFloat(outer.paddingRight) || 0,
+                bottom: parseFloat(outer.paddingBottom) || 0,
+            };
         }
 
-        // 2. Query Text-bearing Nodes
-        let pTags = ttuCachedNodes;
-        if (!isCacheValid) {
-            pTags = Array.from(readerContainer.querySelectorAll('p, h1, h2, h3, h4, h5, h6, li')).filter(el => {
-                if (el.closest('#nt-ttu-chrono-wrapper, nav, .menu, header')) return false;
-                return (el.textContent || '').trim().length > 0;
-            }) as Element[];
-        }
+        // 2. Query Text-bearing Blocks
+        let units = ttuCachedNodes;
+        if (!isCacheValid) units = collectTextUnits(readerContainer);
 
         const sectionIndex = getSectionIndex(activeContainer);
-        lastCachedSectionIndex = sectionIndex;
 
-        if (pTags.length === 0) {
+        if (units.length === 0) {
             lastCachedTotal = 0;
 
             // Differentiate temporary loading unmounts from permanent cover/illustration pages
             const hasImages = !!readerContainer.querySelector('img, image, svg, canvas, picture, [class*="illust"], [class*="image"], [class*="img"]');
             const isDeferred = !hasImages;
 
-
             return { current: 0, total: 0, sectionIndex, isPaginated: cachedIsPaginated, isLayoutDeferred: isDeferred };
         }
 
         // Layout Stability Guard: If layout is not loaded, defer transition processing
-        const firstParagraph = pTags[0];
-        const firstParaRect = firstParagraph ? firstParagraph.getBoundingClientRect() : null;
-        if (firstParaRect && firstParaRect.width === 0 && firstParaRect.height === 0) {
+        const firstParaRect = units[0].el.getBoundingClientRect();
+        if (firstParaRect.width === 0 && firstParaRect.height === 0) {
             return { current: 0, total: lastCachedTotal, sectionIndex, isPaginated: cachedIsPaginated, isLayoutDeferred: true };
         }
 
         // 3. Cache Rebuild & Prefix Sum Calculations
-        if (!isCacheValid || ttuCachedNodes.length !== pTags.length || ttuCachedNodes[0] !== pTags[0]) {
-            ttuCachedNodes = pTags;
-            ttuCachedAccumulated = new Array(pTags.length);
+        if (!isCacheValid || ttuCachedNodes !== units) {
+            ttuCachedNodes = units;
+            ttuCachedAccumulated = new Array(units.length);
             let acc = 0;
-
-            for (let i = 0; i < pTags.length; i++) {
-                const el = pTags[i];
-                let count = ttuCharCountCache.get(el);
-                if (count === undefined) {
-                    let text = '';
-                    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-                    let n;
-                    while ((n = walker.nextNode())) {
-                        if (!shouldIgnoreNode(n.parentElement)) {
-                            text += n.nodeValue || '';
-                        }
-                    }
-                    const matches = text.match(JP_CHAR_PATTERN);
-                    count = matches ? matches.length : 0;
-                    ttuCharCountCache.set(el, count);
-                }
-                acc += count;
+            for (let i = 0; i < units.length; i++) {
+                acc += units[i].chars;
                 ttuCachedAccumulated[i] = acc;
             }
             isCacheValid = true;
@@ -444,6 +453,7 @@ export function extractAdvancedCharCount(
 
         const total = ttuCachedAccumulated[ttuCachedAccumulated.length - 1] || 0;
         lastCachedTotal = total;
+        const box = readBox(readerContainer);
 
         // 4. Binary Search for last explored paragraph
         let low = 0;
@@ -452,28 +462,9 @@ export function extractAdvancedCharCount(
 
         while (low <= high) {
             const mid = Math.floor((low + high) / 2);
-            const r = ttuCachedNodes[mid].getBoundingClientRect();
-
-            let explored = false;
-            if (r.width === 0 || r.height === 0) {
-                explored = true; // Treats unrendered nodes as explored
-            } else if (cachedIsVertical) {
-                if (cachedIsPaginated) {
-                    explored = r.bottom <= 0.5;
-                } else {
-                    if (cachedWritingMode === 'vertical-lr') {
-                        explored = r.right <= 0.5;
-                    } else {
-                        explored = r.left >= (cachedVw + 0.5);
-                    }
-                }
-            } else {
-                if (cachedIsPaginated) {
-                    explored = r.right <= 0.5;
-                } else {
-                    explored = r.bottom <= 0.5;
-                }
-            }
+            const r = ttuCachedNodes[mid].el.getBoundingClientRect();
+            // Unrendered nodes are treated as explored.
+            const explored = r.width === 0 || r.height === 0 || isScrolledOff(r, box);
 
             if (explored) {
                 lastIdx = mid;
@@ -488,7 +479,7 @@ export function extractAdvancedCharCount(
         // 5. High-Precision Localized Sub-Paragraph Progress Tracker
         const currentIdx = lastIdx + 1;
         if (currentIdx < ttuCachedNodes.length) {
-            const activeEl = ttuCachedNodes[currentIdx];
+            const activeEl = ttuCachedNodes[currentIdx].el;
             const r = activeEl.getBoundingClientRect();
 
             // Continuous Scroll Boundary Check
@@ -496,21 +487,20 @@ export function extractAdvancedCharCount(
             if (cachedIsPaginated) {
                 // Goal 1: Bypass text-node measurements in columns unless split or highlighted
                 const isSplit = cachedIsVertical
-                    ? (r.bottom > cachedVh || r.top < 0)
-                    : (r.right > cachedVw || r.left < 0);
+                    ? (r.bottom > box.bottom + 0.5 || r.top < box.top - 0.5)
+                    : (r.right > box.right + 0.5 || r.left < box.left - 0.5);
                 needsSubParagraphTracking = isSplit || activeEl.querySelector("[class^='ttu-whispersync-line-highlight-']") !== null;
             } else {
                 if (cachedIsVertical) {
                     if (cachedWritingMode === 'vertical-lr') {
-                        needsSubParagraphTracking = r.left < -0.5;
+                        needsSubParagraphTracking = r.left < box.left - 0.5;
                     } else {
-                        needsSubParagraphTracking = r.right > (cachedVw + 0.5);
+                        needsSubParagraphTracking = r.right > (box.right + 0.5);
                     }
                 } else {
-                    needsSubParagraphTracking = r.top < -0.5;
+                    needsSubParagraphTracking = r.top < box.top - 0.5;
                 }
             }
-
 
             if (needsSubParagraphTracking) {
                 const spans = activeEl.querySelectorAll("[class^='ttu-whispersync-line-highlight-']");
@@ -531,111 +521,68 @@ export function extractAdvancedCharCount(
 
                 if (spans.length > 0 && !jitenActive) {
                     spans.forEach(s => {
-                        if (shouldIgnoreNode(s)) return;
-
-                        if (isScrolledOff(s.getBoundingClientRect())) {
-                            const m = s.textContent?.match(JP_CHAR_PATTERN);
-                            if (m) {
-                                current += m.length;
-                            }
-                        }
+                        if (hasSkippedAncestor(s, activeEl)) return;
+                        if (isScrolledOff(s.getBoundingClientRect(), box)) current += countElement(s);
                     });
-                } else if (jitenActive) {
-                    // [FIX:jiten] Per-character scrolled-off count for the active paragraph.
-                    // Uses the shared isScrolledOff() axis test, but on each character's OWN
-                    // rect so a fold-straddling line/word contributes precisely its read portion
-                    // instead of being counted 0/all. A node-level fast path keeps it cheap: a
-                    // node whose own box is cleanly scrolled off counts all its JP at once; only a
-                    // node whose box crosses the fold is walked per character.
-                    if (!reusableRange && typeof document !== 'undefined') {
-                        reusableRange = document.createRange();
-                    }
-                    const walker = document.createTreeWalker(activeEl, NodeFilter.SHOW_TEXT);
-                    let n: Node | null;
-                    while ((n = walker.nextNode())) {
-                        const parent = (n as Text).parentElement;
-                        if (!parent || shouldIgnoreNode(parent)) {
-                            continue;
-                        }
-                        const text = n.nodeValue || '';
-                        if (!text.trim() || !JP_CHAR_TEST.test(text)) { // [FIX:jiten] non-stateful test
-                            continue;
-                        }
-                        if (!reusableRange) continue;
-
-                        // Fast path: whole node cleanly scrolled off → count all its JP chars.
-                        reusableRange.selectNodeContents(n);
-                        const nodeRect = reusableRange.getBoundingClientRect();
-                        if (nodeRect.width === 0 && nodeRect.height === 0) continue;
-                        if (isScrolledOff(nodeRect)) {
-                            const matches = text.match(JP_CHAR_PATTERN);
-                            if (matches) current += matches.length;
-                            continue;
-                        }
-
-                        // Node straddles the fold (or is fully below): resolve per character so a
-                        // line broken across a page column is counted exactly up to the fold.
-                        for (let k = 0; k < text.length; k++) {
-                            const ch = text[k];
-                            if (!JP_CHAR_TEST.test(ch)) continue;
-                            reusableRange.setStart(n, k);
-                            reusableRange.setEnd(n, k + 1);
-                            const cr = reusableRange.getBoundingClientRect();
-                            if (cr.width === 0 && cr.height === 0) continue;
-                            if (isScrolledOff(cr)) current += 1;
-                        }
-                    }
                 } else {
-                    // Fallback to text node precision tracking when highlights are absent
-                    const walker = document.createTreeWalker(activeEl, NodeFilter.SHOW_TEXT);
-                    let n;
-
-                    if (!reusableRange && typeof document !== 'undefined') {
-                        reusableRange = document.createRange();
-                    }
-
-                    // Node limit removed to ensure 100% accuracy on extremely long web novel paragraphs
-                    while ((n = walker.nextNode())) {
-                        const parent = n.parentElement;
-                        if (!parent || shouldIgnoreNode(parent)) {
-                            continue;
-                        }
-
-                        const text = n.nodeValue || '';
-                        if (!text.trim() || !JP_CHAR_TEST.test(text)) { // [FIX:jiten] stateless test (see JP_CHAR_TEST)
-                            continue;
-                        }
-
-                        let sExp = false;
-                        // Goal 1 Optimization: Measure parent bounding box directly to bypass DOM range creation
-                        if (parent.tagName === 'SPAN' || parent.tagName === 'RUBY' || parent.tagName === 'RT') {
-                            const nr = parent.getBoundingClientRect();
-                            if (nr.width > 0 && nr.height > 0) {
-                                sExp = isScrolledOff(nr);
-                            }
-                        } else if (reusableRange) {
-                            reusableRange.selectNodeContents(n);
-                            const nr = reusableRange.getBoundingClientRect();
-
-                            if (nr.width === 0 || nr.height === 0) continue;
-
-                            sExp = isScrolledOff(nr);
-                        }
-
-                        if (sExp) {
-                            const matches = text.match(JP_CHAR_PATTERN);
-                            if (matches) {
-                                current += matches.length;
-                            }
-                        }
-                    }
+                    current += countScrolledOff(activeEl, box, jitenActive);
                 }
             }
         }
 
         return { current, total, sectionIndex, isPaginated: cachedIsPaginated };
-    } catch (e) {
+    } catch {
         // Extraction failed; signal "no data" so the caller holds last value.
         return null;
     }
 }
+
+/**
+ * The scrolled-off characters of a partly read block. With Jiten, each character
+ * of a node that straddles the fold is measured on its own.
+ */
+function countScrolledOff(block: Element, box: Box, perCharacter: boolean): number {
+    if (!reusableRange) reusableRange = document.createRange();
+    let count = 0;
+    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+    // Node limit removed to ensure 100% accuracy on extremely long web novel paragraphs
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        const parent = n.parentElement;
+        if (!parent || hasSkippedAncestor(n, block)) continue;
+        const text = n.nodeValue || '';
+        const chars = countReaderChars(text);
+        if (!chars) continue;
+
+        if (!perCharacter && (parent.tagName === 'SPAN' || parent.tagName === 'RUBY')) {
+            // Measure the parent box directly to skip DOM range creation
+            const rect = parent.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0 && isScrolledOff(rect, box)) count += chars;
+            continue;
+        }
+
+        reusableRange.selectNodeContents(n);
+        const nodeRect = reusableRange.getBoundingClientRect();
+        if (nodeRect.width === 0 && nodeRect.height === 0) continue;
+        // Fast path: the whole node is cleanly scrolled off.
+        if (isScrolledOff(nodeRect, box)) {
+            count += chars;
+            continue;
+        }
+        if (!perCharacter) continue;
+
+        // Node straddles the fold (or is fully below): resolve per character so a
+        // line broken across a page column is counted exactly up to the fold.
+        for (let k = 0; k < text.length;) {
+            const ch = String.fromCodePoint(text.codePointAt(k)!);
+            if (countReaderChars(ch) > 0) {
+                reusableRange.setStart(n, k);
+                reusableRange.setEnd(n, k + ch.length);
+                const rect = reusableRange.getBoundingClientRect();
+                if ((rect.width > 0 || rect.height > 0) && isScrolledOff(rect, box)) count += 1;
+            }
+            k += ch.length;
+        }
+    }
+    return count;
+}
+

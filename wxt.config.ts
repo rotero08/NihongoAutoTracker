@@ -31,6 +31,18 @@ try {
 
 const currentBrowser = process.env.WXT_BROWSER || 'chrome';
 
+const icons = {
+  "16": "icon/16.png",
+  "32": "icon/32.png",
+  "48": "icon/48.png",
+  "96": "icon/96.png",
+  "128": "icon/128.png"
+};
+
+// Where the toolbar button starts out in Firefox, which otherwise puts it in the
+// extensions menu. Chrome ignores `default_area`.
+const toolbarButton = { default_icon: icons, default_area: 'navbar' as const };
+
 // Persistent dev profiles, one per browser family. Both are always configured:
 // the browser actually launched can come from the CLI (`wxt -b chrome`) rather
 // than from WXT_BROWSER, and a profile that is only set up for the env value
@@ -60,10 +72,6 @@ export default defineConfig({
     },
   },
 
-  web_accessible_resources: [
-    { resources: ['ttu-live-bridge.js'], matches: ['https://reader.ttsu.app/*', 'https://app.yatsu.moe/*', 'https://manga.manabe.es/*'] }
-  ],
-
   webExt: {
     keepProfileChanges: true,
     firefoxProfile: firefoxProfilePath,
@@ -73,7 +81,6 @@ export default defineConfig({
       'https://www.youtube.com/watch?v=JPcsLaGA7fI&list=PLI76y3FWv18CrvaxtcS5QcAb7qaUQHtmB',
       'https://reader.ttsu.app',
       'https://app.yatsu.moe',
-      'https://manga.manabe.es/ranobe/1?yomiyasuId=6601e1448da0d5f8523883fa',
       'https://www.yomiuri.co.jp/editorial/20260506-GYT1T00155/',
     ],
   },
@@ -88,38 +95,33 @@ export default defineConfig({
       'notifications',
       'tabs',
       'alarms',
-      'scripting',
-      'activeTab'
     ],
     host_permissions: [
       'https://nihongotracker.app/*',
       'https://*.nihongotracker.app/*',
       'https://api.trakt.tv/*',
     ],
-    icons: {
-      "16": "icon/16.png",
-      "32": "icon/32.png",
-      "48": "icon/48.png",
-      "96": "icon/96.png",
-      "128": "icon/128.png"
-    },
-    action: {
-      default_icon: {
-        "16": "icon/16.png",
-        "32": "icon/32.png",
-        "48": "icon/48.png",
-        "96": "icon/96.png",
-        "128": "icon/128.png"
-      },
-      // @ts-ignore
-      default_area: 'navbar',
-    },
+    // The page-world copy of the ttu reader position. Chrome only lets a page load
+    // it on the hosts listed here; Firefox builds inline it instead.
+    web_accessible_resources: [
+      { resources: ['ttu-live-bridge.js'], matches: ['https://reader.ttsu.app/*', 'https://app.yatsu.moe/*'] },
+    ],
+    icons,
+    // Firefox is built as MV2, where the button is `browser_action`. WXT keeps
+    // whichever of the two keys the target uses.
+    action: toolbarButton,
+    browser_action: toolbarButton,
     browser_specific_settings: {
       gecko: {
         id: 'nihongo-auto-tracker@nta.com',
-        // @ts-ignore
+        // 140 is the first Firefox that shows the data consent declared below. An
+        // older one would install the add-on and send data without asking.
+        strict_min_version: '140.0',
+        // Sent out of the browser: the API key (and Trakt sign-in), the addresses and
+        // titles of what is logged, character counts and times read off pages, and
+        // what is searched to match them. PRIVACY.md has the full list.
         data_collection_permissions: {
-          required: ['none'],
+          required: ['authenticationInfo', 'browsingActivity', 'websiteContent', 'searchTerms'],
         },
       },
     },

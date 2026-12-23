@@ -6,40 +6,44 @@ on:
       - 'v*' # Triggers when you push a version tag, e.g., v4.0.1
   workflow_dispatch: # Allows manual trigger
 
+# Only the release job may write to the repository, and it installs no dependencies.
 permissions:
-  contents: write # Required to create releases and upload assets
+  contents: read
 
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
+    outputs:
+      built: ${{ steps.built.outputs.built }}
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          fetch-depth: 0 # Fetches full git history to read annotated tag messages
+          persist-credentials: false
 
       # Safety Step: Automatically verify that your pushed tag matches wxt.config.ts
       - name: Validate Version Match
         if: github.ref_type == 'tag'
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG_VERSION="${{ github.ref_name }}"
-          CLEAN_TAG_VERSION="${TAG_VERSION#v}" # Strip 'v' prefix
-          
+          CLEAN_TAG_VERSION="${REF_NAME#v}" # Strip 'v' prefix
+
           # Extract version string from wxt.config.ts
           WXT_VERSION=$(node -e "
             const fs = require('fs');
             const content = fs.readFileSync('wxt.config.ts', 'utf8');
-            const match = content.match(/version:\s*['\"\`]([^'\"\`]+)['\"\`]/);
+            const match = content.match(/\bversion:\s*['\"\`]([^'\"\`]+)['\"\`]/);
             if (match) {
               console.log(match[1]);
             } else {
               process.exit(1);
             }
           ")
-          
+
           echo "Pushed Tag Version: $CLEAN_TAG_VERSION"
           echo "WXT Config Version: $WXT_VERSION"
-          
+
           if [ "$CLEAN_TAG_VERSION" != "$WXT_VERSION" ]; then
             echo "❌ ERROR: The pushed git tag ($CLEAN_TAG_VERSION) does not match the version inside wxt.config.ts ($WXT_VERSION)!"
             echo "Please use the 'pnpm release' command to automatically keep your tag and files synchronized."
@@ -48,18 +52,22 @@ jobs:
           echo "✅ Version validation passed."
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v3
-        with:
-          version: 9
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
-          node-version: '20'
+          node-version: '24'
           cache: 'pnpm'
 
       - name: Install Dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Type Check
+        run: pnpm compile
+
+      - name: Test
+        run: pnpm test
 
       - name: Build Extension (Firefox)
         run: pnpm wxt build --browser firefox
@@ -67,44 +75,104 @@ jobs:
       - name: Build and Zip Extension (Chrome)
         run: pnpm wxt zip --browser chrome
 
+      - name: Upload Chrome ZIP
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: chrome-zip
+          path: .output/*-chrome.zip
+          include-hidden-files: true # .output is a hidden directory
+          if-no-files-found: error
+
+      # From here on the release job runs, even if the AMO submission fails.
+      - name: Mark Build Output Ready
+        id: built
+        run: echo "built=true" >> "$GITHUB_OUTPUT"
+
+      # AMO needs readable sources for the minified build. Only committed files go in.
+      - name: Package Sources
+        run: git archive --format=zip --output="$RUNNER_TEMP/sources.zip" HEAD
+
       # Submit to Firefox AMO and sign/download
       - name: Submit to Firefox AMO
         id: web-ext-submit
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
         run: |
+          set -o pipefail
           FIREFOX_DIR=$(find .output -maxdepth 1 -type d -name "firefox-*" | head -n 1)
           echo "Found build directory: $FIREFOX_DIR"
-          
-          pnpm dlx web-ext sign \
-            --api-key="${{ secrets.AMO_JWT_ISSUER }}" \
-            --api-secret="${{ secrets.AMO_JWT_SECRET }}" \
-            --channel=listed \
-            --source-dir="$FIREFOX_DIR" \
-            || echo "Submission completed, but immediate signing/download timed out or requires manual review."
+
+          if ! pnpm exec web-ext sign --channel=listed --source-dir="$FIREFOX_DIR" --upload-source-code="$RUNNER_TEMP/sources.zip" 2>&1 | tee web-ext-sign.log; then
+            # Waiting for approval can time out after a successful submission.
+            if grep -q "Approval: timeout exceeded" web-ext-sign.log; then
+              echo "::notice::Submitted to AMO, approval is pending. sync-signed-xpi.yml attaches the XPI later."
+            else
+              echo "::error::The submission to Firefox AMO failed, see the log above."
+              exit 1
+            fi
+          fi
 
       - name: Upload Signed XPI Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: firefox-signed-xpi
           path: web-ext-artifacts/*.xpi
           if-no-files-found: warn
 
-      # Create/Update GitHub Release and upload assets matching user's selections
+      # Sync the listing description and privacy policy to the Firefox AMO store page
+      - name: Sync Store Listing
+        if: ${{ !cancelled() && steps.built.outputs.built == 'true' }}
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+          AMO_ADDON_ID: ${{ secrets.AMO_ADDON_ID }}
+        run: node .github/scripts/sync-description.js
+
+  # Create/Update GitHub Release and upload assets matching user's selections
+  release:
+    needs: build-and-deploy
+    if: ${{ !cancelled() && needs.build-and-deploy.outputs.built == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Required to create releases and upload assets
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0 # Fetches full git history to read annotated tag messages
+
+      - name: Download Chrome ZIP
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: chrome-zip
+          path: .output
+
+      - name: Download Signed XPI
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        continue-on-error: true # There is none while AMO approval is pending
+        with:
+          name: firefox-signed-xpi
+          path: web-ext-artifacts
+
       - name: Attach Assets to GitHub Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            TAG_NAME="${{ github.ref_name }}"
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG_NAME="$REF_NAME"
           else
             VERSION=$(node -e "const fs = require('fs'); const pkg = JSON.parse(fs.readFileSync('./package.json', 'utf8')); console.log(pkg.version);")
             TAG_NAME="v$VERSION"
           fi
           CLEAN_VERSION="${TAG_NAME#v}"
-          
+
           UPLOAD_FILES=()
 
           # --- Firefox XPI ---
-          XPI_FILE=$(find web-ext-artifacts -name "*.xpi" | head -n 1)
+          XPI_FILE=$(find web-ext-artifacts -name "*.xpi" 2>/dev/null | head -n 1)
           if [ -n "$XPI_FILE" ]; then
             echo "Signed XPI found: $XPI_FILE"
             XPI_DIR=$(dirname "$XPI_FILE")
@@ -150,8 +218,9 @@ jobs:
           echo "$TAG_MSG"
           echo "--- DEBUG END ---"
 
-          # Extract clean notes by filtering out any line containing RELEASE_TYPE
-          CLEAN_NOTES=$(echo "$TAG_MSG" | grep -v "RELEASE_TYPE:")
+          # Extract clean notes by filtering out any line containing RELEASE_TYPE.
+          # grep exits 1 when nothing is left, which a draft without notes does.
+          CLEAN_NOTES=$(echo "$TAG_MSG" | grep -v "RELEASE_TYPE:" || true)
 
           # Check if release already exists (for robust re-runs)
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
@@ -179,11 +248,3 @@ jobs:
                 --notes "$TAG_MSG"
             fi
           fi
-
-      # Sync listing description to Firefox AMO store page
-      - name: Sync Store Description
-        env:
-          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
-          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
-          AMO_ADDON_ID: ${{ secrets.AMO_ADDON_ID }}
-        run: node .github/scripts/sync-description.js

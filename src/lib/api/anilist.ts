@@ -10,7 +10,7 @@
 import { addDebugLog } from '../storage/debug';
 import type { AnimeMediaData } from '../types';
 import { fetchWithTimeout, sleep } from '../utils/net';
-import { searchMedia, type MediaSearchResult } from './nihongotracker';
+import { requestError, searchMedia, type MediaSearchResult } from './nihongotracker';
 
 /** Shape of an individual search result */
 export type AniListSearchResult = MediaSearchResult;
@@ -22,14 +22,14 @@ export type AniListSearchResult = MediaSearchResult;
  *
  * @param query - Search term (typically a Japanese book title)
  * @param perPage - Number of results to return (default 5)
- * @returns Array of search results, or empty array on failure
+ * @throws when the search itself failed, so callers can say so
  */
 export async function searchAniList(query: string, perPage = 5): Promise<AniListSearchResult[]> {
   try {
     return await searchMedia({ search: query, type: 'novel', perPage });
   } catch (err) {
     await addDebugLog('WARN', 'AniList', 'Search failed', err);
-    return [];
+    throw err;
   }
 }
 
@@ -60,7 +60,6 @@ const MEDIA_QUERY = `
       id
       title { native romaji english }
       coverImage { large }
-      description
       episodes
       duration
       status
@@ -90,8 +89,9 @@ async function requestEntry(id: number): Promise<AniListEntry | null> {
       await sleep(Math.min(MAX_RATE_LIMIT_WAIT_SECS, retryAfter) * 1000);
       continue;
     }
-    if (res.status === 404) return null;
-    if (!res.ok) throw new Error(`AniList responded ${res.status}`);
+    // No such entry (or an id it does not accept) is an answer; anything else is a failure.
+    if (res.status === 404 || res.status === 400) return null;
+    if (!res.ok) throw requestError('AniList lookup', res.status);
 
     const media = (await res.json())?.data?.Media;
     if (!media) return null;
@@ -108,7 +108,6 @@ async function requestEntry(id: number): Promise<AniListEntry | null> {
         contentTitleRomaji: media.title?.romaji || undefined,
         contentImage: media.coverImage?.large || undefined,
         coverImage: media.coverImage?.large || undefined,
-        description: media.description || undefined,
         type: 'anime',
         episodes: media.episodes || undefined,
         episodeDuration: media.duration || undefined,
@@ -118,23 +117,23 @@ async function requestEntry(id: number): Promise<AniListEntry | null> {
       sequels,
     };
   }
-  throw new Error('AniList rate limit exceeded');
+  throw requestError('AniList lookup (rate limit)', 429);
 }
 
 function getEntry(id: number): Promise<AniListEntry | null> {
   let request = entryRequests.get(id);
   if (!request) {
-    request = requestEntry(id).catch(async (err) => {
+    // Failures are thrown on: an outage must not read as "no such entry".
+    request = requestEntry(id).catch((err) => {
       entryRequests.delete(id);
-      await addDebugLog('WARN', 'AniList', `Lookup of entry ${id} failed`, err);
-      return null;
+      throw err;
     });
     entryRequests.set(id, request);
   }
   return request;
 }
 
-/** Media details for an AniList anime id, or undefined when unavailable. */
+/** Media details for an AniList anime id, or undefined when there is no such entry. */
 export async function fetchAniListMedia(id: number): Promise<AnimeMediaData | undefined> {
   return (await getEntry(id))?.media;
 }

@@ -3,10 +3,15 @@
  *
  * Manages debug logs entirely in RAM to prevent disk write performance issues.
  * Capped at a maximum of 200 entries. Logs are managed centrally in the
- * background service worker context and accessed via message passing.
+ * background service worker context and accessed via message passing. Where
+ * available, a copy lives in session storage (memory only) so that a restarted
+ * worker keeps them.
  */
 
+import { browser } from 'wxt/browser';
 import type { DebugLogEntry } from '../types';
+
+const SESSION_KEY = 'natDebugLogs';
 
 // Global in-memory log buffer (only holds data in the active background runtime)
 let ramLogs: DebugLogEntry[] = [];
@@ -15,15 +20,42 @@ export function getRamLogs(): DebugLogEntry[] {
   return ramLogs;
 }
 
+const sessionArea = () => (browser.storage as any)?.session as
+  | { get(key: string): Promise<Record<string, unknown>>; set(items: Record<string, unknown>): Promise<void> }
+  | undefined;
+
+let saveTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** Copy to session storage, at most once a second. */
+function persist(): void {
+  if (saveTimer !== undefined) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = undefined;
+    sessionArea()?.set({ [SESSION_KEY]: ramLogs }).catch(() => null);
+  }, 1000);
+}
+
+/** Bring back the entries logged before this worker started. */
+export async function restoreRamLogs(): Promise<void> {
+  try {
+    const stored = (await sessionArea()?.get(SESSION_KEY))?.[SESSION_KEY];
+    if (Array.isArray(stored)) ramLogs = [...(stored as DebugLogEntry[]), ...ramLogs].slice(-200);
+  } catch {
+    /* No session storage: the logs start empty. */
+  }
+}
+
 export function pushRamLog(entry: DebugLogEntry): void {
   ramLogs.push(entry);
   if (ramLogs.length > 200) {
     ramLogs.splice(0, ramLogs.length - 200);
   }
+  persist();
 }
 
 export function clearRamLogs(): void {
   ramLogs = [];
+  persist();
 }
 
 /**

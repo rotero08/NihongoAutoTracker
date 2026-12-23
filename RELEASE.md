@@ -9,15 +9,17 @@ This project uses GitHub Actions to automate building, submitting, and updating 
 The release workflow is automated. You do not need to manually modify the version strings in your configuration files before running the deployment command.
 
 ### Step 1: Push your current updates to the main branch
-Before creating a release, verify that all regular code changes are committed and pushed to your branch:
+Before creating a release, check your changes, then commit and push them. Add files by name (or with `git add -p`) rather than with `git add .`, so that nothing local ends up in the repository:
 ```bash
-git add .
+pnpm compile && pnpm test
+git status
+git add <files>
 git commit -m "feat: add feature updates"
 git push origin main
 ```
 
 ### Step 2: Run the Release Script
-Run the built-in release helper in your project root:
+Run the built-in release helper in your project root. The working tree must be clean:
 ```bash
 pnpm release
 ```
@@ -35,7 +37,10 @@ pnpm release
 
 ## How the Automation Flows
 
-1. **Safety Check:** The workflow starts by reading the pushed tag version and validating it against the version defined in `wxt.config.ts`. If they do not match, the workflow halts immediately to prevent mismatched deployments.
-2. **Submission & Direct Upload:** The action builds your extension and signs it on Firefox AMO [22]. If it gets approved immediately, it downloads the signed `.xpi` file and uploads it to your GitHub Release [22].
-3. **If Manual Review is Required:** If Firefox flags the submission for manual review, the initial action finishes without creating a release. It will not fail or break your pipeline.
-4. **Automated Fallback:** A silent background job (`sync-signed-xpi.yml`) runs every 6 hours. It checks AMO to see if your extension version has been approved. Once approved, this script will download the `.xpi` and automatically attach it to the GitHub Release. This background check is designed to skip pending versions gracefully and will not send you failure emails.
+1. **Safety Check:** The workflow reads the pushed tag and validates it against the version defined in `wxt.config.ts`. If they do not match, it stops immediately to prevent mismatched deployments.
+2. **Checks and Build:** It installs the locked dependencies, type-checks, runs the tests, builds the Firefox extension and zips the Chrome one. A failure here stops the release.
+3. **Submission:** The Firefox build is submitted to AMO with the `web-ext` version pinned in `package.json`. If it is approved in time, the signed `.xpi` is downloaded. If AMO is still reviewing it, the run notes that and carries on. Any other submission error (credentials, validation, a version that already exists) marks the run as failed.
+4. **GitHub Release:** A separate job, the only one allowed to write to the repository, creates the release with the Chrome `.zip` and, if there is one, the `.xpi`. It runs even when the AMO submission failed.
+5. **Automated Fallback:** A scheduled job (`sync-signed-xpi.yml`) runs every 6 hours. It checks AMO to see if a version has been approved since, downloads its `.xpi` and attaches it to the GitHub Release. Versions still pending are skipped without failure emails.
+
+The workflow needs the repository secrets `AMO_JWT_ISSUER`, `AMO_JWT_SECRET` and `AMO_ADDON_ID`. The actions it uses are pinned to commit hashes, with the version in a comment.

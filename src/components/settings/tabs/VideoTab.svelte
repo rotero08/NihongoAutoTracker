@@ -5,7 +5,13 @@
    * Configures automatic logging thresholds and display rules on video hosts.
    */
 
+  import { onDestroy } from "svelte";
   import { configStorage } from "@/lib/storage/config";
+  import { patchConfig } from "@/lib/api/nihongotracker";
+  import { bg } from "@/lib/messaging/client";
+  import type { ConfigPatch } from "@/lib/messaging/protocol";
+  import type { ChannelRule } from "@/lib/types";
+  import { channelKeyOf } from "@/lib/utils/youtube-classification";
   import CustomSelect from "@/components/common/CustomSelect.svelte";
   import { stepValue } from "@/lib/utils/math";
   import {
@@ -20,8 +26,9 @@
 
   interface Props {
     onStatus: (msg: string, err?: boolean) => void;
+    onConfirm: (title: string, msg: string) => Promise<boolean>;
   }
-  let { onStatus }: Props = $props();
+  let { onStatus, onConfirm }: Props = $props();
 
   let autoSend = $state(false);
   let threshType = $state("time");
@@ -39,6 +46,16 @@
   let playlistHideNonJp = $state(true);
   let hidePlaylistBadgeIcon = $state(false);
   let showTotal = $state("total");
+  let timeMode = $state<"video" | "real">("video");
+  let channelRules = $state.raw<Record<string, ChannelRule>>({});
+  let newChannel = $state("");
+  let newChannelRule = $state<ChannelRule["rule"]>("always");
+
+  const channels = $derived(
+    Object.entries(channelRules)
+      .map(([key, value]) => ({ key, rule: value.rule, name: value.name || key.replace(/^name:/, "") }))
+      .sort((a, b) => a.name.localeCompare(b.name)),
+  );
 
   const badgeDisplayOptions = [
     { value: "session", label: "This session only" },
@@ -67,61 +84,99 @@
     playlistHideNonJp = cfg.playlistHideNonJapanese ?? true;
     hidePlaylistBadgeIcon = cfg.hidePlaylistBadgeIcon ?? false;
     showTotal = (cfg.showTotalInBadge ?? true) ? "total" : "session";
+    timeMode = cfg.videoTimeMode === "real" ? "real" : "video";
+    channelRules = cfg.channelRules ?? {};
+  }
+
+  /* The player and the playlist logger add channel rules while this tab is open. */
+  const unwatch = configStorage.watch((value) => {
+    channelRules = value?.channelRules ?? {};
+  });
+  onDestroy(unwatch);
+
+  async function save(patch: ConfigPatch, message: string) {
+    try {
+      await patchConfig(patch);
+      onStatus(message);
+    } catch (err) {
+      onStatus(`⚠ ${err instanceof Error ? err.message : err}`, true);
+    }
+  }
+
+  async function setChannelRule(channelKey: string, rule: ChannelRule["rule"] | null, name?: string) {
+    const reply = await bg({ action: "CHANNEL_RULE_SET", channelKey, name, rule });
+    if (!reply.ok) onStatus(`⚠ ${reply.error}`, true);
+    else onStatus(rule === null ? "✓ Channel rule removed" : "✓ Channel rule saved");
+    channelRules = (await configStorage.getValue()).channelRules ?? {};
+  }
+
+  async function addChannel() {
+    const text = newChannel.trim();
+    const isId = /^UC[\w-]{22}$/.test(text);
+    const key = channelKeyOf(isId ? text : null, text);
+    if (!key) return;
+    await setChannelRule(key, newChannelRule, isId ? undefined : text);
+    newChannel = "";
   }
 
   async function persist() {
-    const cfg = (await configStorage.getValue()) as any;
     // Bring typed values back into range (a cleared field or a 0 would otherwise
     // be stored as "queue everything immediately").
     threshPct = clampThresholdValue("percent", threshPct, SEND_THRESHOLD_DEFAULTS.percent);
     threshMin = clampThresholdValue("time", threshMin, SEND_THRESHOLD_DEFAULTS.time);
     queueThreshPct = clampThresholdValue("percent", queueThreshPct, QUEUE_THRESHOLD_DEFAULTS.percent);
     queueThreshMin = clampThresholdValue("time", queueThreshMin, QUEUE_THRESHOLD_DEFAULTS.time);
-    const tVal = threshType === "percent" ? threshPct : threshMin;
-    const qtVal = queueThreshType === "percent" ? queueThreshPct : queueThreshMin;
-    await configStorage.setValue({
-      ...cfg,
-      autoSend,
-      logMode: autoSend ? "auto" : "manual",
-      thresholdType: threshType,
-      thresholdValue: tVal,
-      queueThresholdType: queueThreshType,
-      queueThresholdValue: qtVal,
-      hideButtons,
-      hideIfNotJapanese: hideIfNotJp,
-      hideMusic,
-      logMusicVideos,
-      logSubtitledVideos,
-      enablePlaylistLogger: enablePlaylist,
-      playlistHideNonJapanese: playlistHideNonJp,
-      hidePlaylistBadgeIcon,
-      showTotalInBadge: showTotal === "total",
-    });
-    onStatus("✓ Saved");
+    await save(
+      {
+        autoSend,
+        logMode: autoSend ? "auto" : "manual",
+        thresholdType: threshType as "time" | "percent",
+        thresholdValue: threshType === "percent" ? threshPct : threshMin,
+        queueThresholdType: queueThreshType as "time" | "percent",
+        queueThresholdValue: queueThreshType === "percent" ? queueThreshPct : queueThreshMin,
+        hideButtons,
+        hideIfNotJapanese: hideIfNotJp,
+        hideMusic,
+        logMusicVideos,
+        logSubtitledVideos,
+        videoTimeMode: timeMode,
+        enablePlaylistLogger: enablePlaylist,
+        playlistHideNonJapanese: playlistHideNonJp,
+        hidePlaylistBadgeIcon,
+        showTotalInBadge: showTotal === "total",
+      },
+      "✓ Saved",
+    );
   }
 
   async function reset() {
-    const cfg = (await configStorage.getValue()) as any;
-    await configStorage.setValue({
-      ...cfg,
-      autoSend: false,
-      logMode: "manual",
-      thresholdType: "time",
-      thresholdValue: SEND_THRESHOLD_DEFAULTS.time,
-      queueThresholdType: "time",
-      queueThresholdValue: QUEUE_THRESHOLD_DEFAULTS.time,
-      hideButtons: false,
-      hideIfNotJapanese: false,
-      hideMusic: false,
-      logMusicVideos: false,
-      logSubtitledVideos: false,
-      enablePlaylistLogger: true,
-      playlistHideNonJapanese: true,
-      hidePlaylistBadgeIcon: false,
-      showTotalInBadge: true,
-    });
+    const ok = await onConfirm(
+      "Reset video settings",
+      "Restore the default video settings? Your channel rules are kept.",
+    );
+    if (!ok) return;
+    await save(
+      {
+        autoSend: false,
+        logMode: "manual",
+        thresholdType: "time",
+        thresholdValue: SEND_THRESHOLD_DEFAULTS.time,
+        queueThresholdType: "time",
+        queueThresholdValue: QUEUE_THRESHOLD_DEFAULTS.time,
+        hideButtons: false,
+        hideIfNotJapanese: false,
+        hideMusic: false,
+        logMusicVideos: false,
+        logSubtitledVideos: false,
+        videoTimeMode: "video",
+        enablePlaylistLogger: true,
+        playlistHideNonJapanese: true,
+        hidePlaylistBadgeIcon: false,
+        showTotalInBadge: true,
+      },
+      "✓ Video settings reset",
+    );
     await load();
-    onStatus("✓ Video settings reset");
   }
 
   load();
@@ -160,6 +215,19 @@
     </div>
   {/if}
   </div>
+</div>
+
+<div class="field">
+  <span class="label">Time that gets logged</span>
+  <div class="thresh-row">
+    <label class="thresh-opt">
+      <input type="radio" name="time-mode" value="video" bind:group={timeMode} onchange={persist} /> Video time
+    </label>
+    <label class="thresh-opt">
+      <input type="radio" name="time-mode" value="real" bind:group={timeMode} onchange={persist} /> Time spent watching
+    </label>
+  </div>
+  <p class="hint">At 2x speed, 20 minutes of video are logged as 20 minutes of video time, or as 10 minutes of watching.</p>
 </div>
 
 <div class="field">
@@ -226,6 +294,46 @@
       <span class="toggle-desc">Off by default. Covers translated clips and uploads marked as subbed (EN Sub, Sub Español…), since reading along is not listening practice.</span>
     </span>
   </label>
+</div>
+
+<div class="sub-head"><h3>Channels</h3></div>
+<p class="hint">Channels always or never tracked, whatever the language detection says.</p>
+
+<div class="field">
+  {#if channels.length}
+    <div class="site-list">
+      {#each channels as channel (channel.key)}
+        <div class="site-item">
+          <span class="site-item-host channel-name" title={channel.name}>{channel.name}</span>
+          <select
+            class="channel-rule"
+            aria-label="Rule for {channel.name}"
+            value={channel.rule}
+            onchange={(e) => setChannelRule(channel.key, e.currentTarget.value as ChannelRule["rule"], channelRules[channel.key]?.name)}
+          >
+            <option value="always">Always</option>
+            <option value="never">Never</option>
+          </select>
+          <button type="button" class="channel-remove" onclick={() => setChannelRule(channel.key, null)} aria-label="Remove the rule for {channel.name}">×</button>
+        </div>
+      {/each}
+    </div>
+  {/if}
+  <div class="add-site-row">
+    <input
+      type="text"
+      class="input"
+      placeholder="Channel name, exactly as YouTube shows it"
+      aria-label="Channel name or ID"
+      bind:value={newChannel}
+      onkeydown={(e) => e.key === "Enter" && !e.isComposing && addChannel()}
+    />
+    <select class="channel-rule" aria-label="Rule for the new channel" bind:value={newChannelRule}>
+      <option value="always">Always</option>
+      <option value="never">Never</option>
+    </select>
+    <button type="button" class="btn btn-ghost btn-sm" onclick={addChannel}>Add</button>
+  </div>
 </div>
 
 <div class="sub-head"><h3>Player badge</h3></div>
@@ -298,3 +406,29 @@
 <div class="settings-footer">
   <button class="btn btn-ghost" onclick={reset}>Reset video settings</button>
 </div>
+
+<style>
+  .channel-name {
+    cursor: default;
+  }
+  .channel-rule {
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: 4px;
+    color: var(--color-text);
+    font-family: inherit;
+    font-size: 11px;
+    padding: 2px 4px;
+  }
+  .channel-remove {
+    background: none;
+    border: none;
+    padding: 0 4px;
+    color: var(--color-text-muted);
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .channel-remove:hover {
+    color: var(--color-error);
+  }
+</style>

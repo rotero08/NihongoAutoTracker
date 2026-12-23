@@ -4,8 +4,9 @@ import { spawnSync } from 'child_process';
 import readline from 'readline';
 
 // 1. Read current version from wxt.config.ts
+// `\b` keeps `strict_min_version` from matching.
 const configContent = fs.readFileSync('wxt.config.ts', 'utf8');
-const versionMatch = configContent.match(/version:\s*['"`]([^'"`]+)['"`]/);
+const versionMatch = configContent.match(/\bversion:\s*['"`]([^'"`]+)['"`]/);
 
 if (!versionMatch) {
     console.error("❌ Error: Could not find version inside wxt.config.ts.");
@@ -160,7 +161,24 @@ function getEditorInput(nextVersion, releaseType) {
     return cleanNotes;
 }
 
+// A release commits only the version files, so anything else must be committed first.
+// Checked before the prompts, so no typed release notes are lost.
+function assertCleanWorkingTree() {
+    const statusResult = spawnSync('git', ['status', '--porcelain'], { encoding: 'utf8' });
+    if (statusResult.status !== 0) {
+        console.error("❌ Failed to check git status.");
+        process.exit(1);
+    }
+    if (statusResult.stdout.trim()) {
+        console.warn("\n⚠️ Warning: Your git working directory has uncommitted changes.");
+        console.warn("Please commit or stash your changes before tagging a release.");
+        process.exit(1);
+    }
+}
+
 async function run() {
+    assertCleanWorkingTree();
+
     // Step 1: Select version bump
     const versionIdx = await selectMenu(
         `Select version bump type (Current: \x1b[36m${currentVersion}\x1b[0m):`,
@@ -186,21 +204,12 @@ async function run() {
 function proceedWithRelease(nextVersion, releaseType, releaseNotes) {
     const tagName = `v${nextVersion}`;
 
-    // 1. Safeguard: Check clean working directory
-    const statusResult = spawnSync('git', ['status', '--porcelain'], { encoding: 'utf8' });
-    if (statusResult.status !== 0) {
-        console.error("❌ Failed to check git status.");
-        process.exit(1);
-    }
-    if (statusResult.stdout.trim()) {
-        console.warn("\n⚠️ Warning: Your git working directory has uncommitted changes.");
-        console.warn("Please commit or stash your changes before tagging a release.");
-        process.exit(1);
-    }
+    // 1. Safeguard: the tree may have changed while the notes were written
+    assertCleanWorkingTree();
 
     // 2. Automatically update version in wxt.config.ts
     let config = fs.readFileSync('wxt.config.ts', 'utf8');
-    config = config.replace(/(version:\s*['"`])([^'"`]+)(['"`])/, `$1${nextVersion}$3`);
+    config = config.replace(/(\bversion:\s*['"`])([^'"`]+)(['"`])/, `$1${nextVersion}$3`);
     fs.writeFileSync('wxt.config.ts', config, 'utf8');
     console.log(`📝 Updated version in wxt.config.ts to: ${nextVersion}`);
 

@@ -9,18 +9,23 @@
   import { storage } from "wxt/utils/storage";
   import { onMount } from "svelte";
   import { SESS_CLOSED_PREFIX } from "@/lib/constants";
+  import { editable } from "@/components/common/editable";
+  import { isCount, parseDateInput } from "@/lib/ui/queue-view";
 
   interface Props {
     sessions: QueueSession[];
     itemId: string;
     isReading: boolean;
     isStremio?: boolean;
+    /** A send is under way. */
+    frozen?: boolean;
     onRemoveSession: (sessionId: string) => void;
-    onSessionChange: (sessionIdx: number, field: string, val: any) => void;
+    onSessionChange: (sessionIdx: number, field: "chars" | "mins" | "date", val: string) => unknown;
     onSendSession?: (sessionIdx: number) => void;
+    onError: (error: unknown) => void;
   }
 
-  let { sessions, itemId, isReading, isStremio = false, onRemoveSession, onSessionChange, onSendSession }: Props =
+  let { sessions, itemId, isReading, isStremio = false, frozen = false, onRemoveSession, onSessionChange, onSendSession, onError }: Props =
     $props();
 
   /* Track collapsed state in localStorage, reactive to itemId changes */
@@ -36,36 +41,17 @@
     await storage.setItem(`${SESS_CLOSED_PREFIX}${itemId}`, isOpen ? "0" : "1");
   }
 
-  function rememberEditableStart(e: FocusEvent) {
-    const input = e.currentTarget as HTMLInputElement;
-    input.dataset.editStart = input.value;
-    input.dataset.committed = "true"; // Default to true so click-outside saves
-  }
+  const countField = (index: number, field: "chars" | "mins", min: number) => ({
+    accept: (value: string) => isCount(value, min),
+    commit: (value: string) => onSessionChange(index, field, value),
+    onError,
+  });
 
-  function handleEditableKeydown(e: KeyboardEvent) {
-    const input = e.currentTarget as HTMLInputElement;
-    if (e.key === "Enter") {
-      e.preventDefault();
-      e.stopPropagation();
-      input.dataset.committed = "true";
-      input.blur();
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      input.dataset.committed = "false";
-      input.value = input.dataset.editStart ?? input.defaultValue;
-      input.blur();
-    }
-  }
-
-  function handleEditableBlur(e: FocusEvent, sessionIdx: number, field: string) {
-    const input = e.currentTarget as HTMLInputElement;
-    if (input.dataset.committed === "true") {
-      onSessionChange(sessionIdx, field, input.value);
-    } else {
-      input.value = input.dataset.editStart ?? input.defaultValue;
-    }
-  }
+  const dateField = (index: number) => ({
+    accept: (value: string) => parseDateInput(value) !== null,
+    commit: (value: string) => onSessionChange(index, "date", parseDateInput(value)!),
+    onError,
+  });
 
   /* Accommodate the box size of all session elements to match the largest row value */
   let maxCharsLen = $derived(
@@ -78,17 +64,18 @@
 
 {#if sessions.length > 1}
   <div class="sessions-container">
-    <button class="session-summary" onclick={toggleOpen}>
+    <button type="button" class="session-summary" aria-expanded={isOpen} onclick={toggleOpen}>
       {isOpen ? "▾" : "▸"} {isStremio ? "Episodes" : "Sessions"} ({sessions.length})
     </button>
 
     {#if isOpen}
       <div class="session-list">
-        {#each sessions as session, i}
+        {#each sessions as session, i (session.id)}
+          {@const label = isStremio ? `Episode ${i + 1}` : `Session ${i + 1}`}
           <div class="session-row" class:stremio-session-row={isStremio} data-session-id={session.id}>
             <span class="session-dot"></span>
-            <span class="session-label">
-              {isStremio ? i + 1 : `s${i + 1}`}
+            <span class="session-label" title={session.autoSend ? "Sends by itself when the video ends" : undefined}>
+              {isStremio ? i + 1 : `s${i + 1}`}{session.autoSend ? "*" : ""}
             </span>
 
             {#if isStremio}
@@ -102,11 +89,12 @@
               <input
                 class="ghost-num chars"
                 type="number"
+                min="0"
                 value={session.chars || 0}
+                readonly={frozen}
                 style="width: {Math.min(6, maxCharsLen)}ch;"
-                onfocus={rememberEditableStart}
-                onkeydown={handleEditableKeydown}
-                onblur={(e) => handleEditableBlur(e, i, "chars")}
+                use:editable={countField(i, "chars", 0)}
+                aria-label={`${label} characters`}
               />
               <span class="unit">chars</span>
             {/if}
@@ -116,20 +104,22 @@
               type="number"
               min="1"
               value={Math.max(1, Math.round(session.secs / 60))}
+              readonly={frozen}
               style="width: {Math.min(4, maxMinsLen)}ch;"
-              onfocus={rememberEditableStart}
-              onkeydown={handleEditableKeydown}
-              onblur={(e) => handleEditableBlur(e, i, "mins")}
+              use:editable={countField(i, "mins", 1)}
+              aria-label={`${label} minutes`}
             />
             <span class="unit">min</span>
 
             <button
               type="button"
               class="send-sess-btn"
-              title="Log episode individually"
+              title={isStremio ? "Log episode individually" : "Log session individually"}
+              aria-label={`Send ${label.toLowerCase()}`}
+              disabled={frozen}
               onclick={() => onSendSession?.(i)}
             >
-              <svg viewBox="0 0 24 24">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" />
               </svg>
             </button>
@@ -138,19 +128,17 @@
               class="ghost-date"
               type="datetime-local"
               value={toLocalDT(session.date)}
-              onfocus={rememberEditableStart}
-              onkeydown={handleEditableKeydown}
-              onchange={(e) =>
-                onSessionChange(
-                  i,
-                  "date",
-                  (e.target as HTMLInputElement).value,
-                )}
+              readonly={frozen}
+              use:editable={dateField(i)}
+              aria-label={`${label} date`}
             />
 
             <button
+              type="button"
               class="remove-btn"
               title="Remove"
+              aria-label={`Remove ${label.toLowerCase()}`}
+              disabled={frozen}
               onclick={() => onRemoveSession(session.id)}>×</button
             >
           </div>
@@ -255,7 +243,6 @@
   }
   .ghost-num:focus {
     background: color-mix(in srgb, var(--color-accent) 14%, transparent);
-    outline: none;
   }
   .ghost-num.mins {
     width: 20px;
@@ -297,7 +284,6 @@
   .ghost-date:focus {
     background: rgba(255, 255, 255, 0.06);
     color: var(--color-text, #dde4f0);
-    outline: none;
   }
   .remove-btn {
     background: none;
@@ -325,6 +311,11 @@
   }
   .send-sess-btn:active {
     transform: scale(0.9);
+  }
+  .send-sess-btn:disabled,
+  .remove-btn:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
   }
   .send-sess-btn svg {
     width: 10px;

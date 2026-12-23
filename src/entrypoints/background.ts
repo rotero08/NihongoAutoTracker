@@ -1,22 +1,66 @@
 /**
  * ── Background Service Worker ────────────────────────────────────────────────
  * Central dispatcher context handling browser events and message handshakes.
+ * It owns the queues: the queue service is the only writer and the only sender.
  */
 
 import { defineBackground } from '#imports';
-import { submitLog, fetchYoutubeVideoInfo } from '@/lib/api/nihongotracker';
+import { fetchYoutubeVideoInfo, searchMedia } from '@/lib/api/nihongotracker';
 import { importStremioFromTrakt } from '@/lib/api/trakt';
-import { ACTIVE_SETTINGS_TAB_KEY, JP_ALL_RE, LAST_FLUSH_DATE_KEY, STREMIO_LAST_POLL_AT_KEY } from '@/lib/constants';
+import { ACTIVE_SETTINGS_TAB_KEY, LAST_FLUSH_DATE_KEY, STREMIO_LAST_POLL_AT_KEY } from '@/lib/constants';
+import { isProtocolAction, senderKind, type LogDirectReplyFields, type Request } from '@/lib/messaging/protocol';
+import { getMediaHistory, getPlaylist, getVideoInfo, searchReadingMedia } from '@/lib/nt/reads';
+import { createMessageHost } from '@/lib/queue/host';
+import { migrate } from '@/lib/queue/migrate';
+import { postLog } from '@/lib/queue/post';
+import { createQueueService } from '@/lib/queue/service';
+import { countJapanese } from '@/lib/reading/count';
+import { findReaderByUrl } from '@/lib/reading/readers';
+import { estimateReadingSpeed, type ReadingSpeedStats } from '@/lib/reading/speed';
 import { configStorage } from '@/lib/storage/config';
-import { addDebugLog, clearRamLogs, getRamLogs, pushRamLog } from '@/lib/storage/debug';
+import { addDebugLog, clearRamLogs, getRamLogs, pushRamLog, restoreRamLogs } from '@/lib/storage/debug';
 import { readingQueueStorage, stremioQueueStorage, videoQueueStorage } from '@/lib/storage/queues';
 import type { TrackerConfig } from '@/lib/types';
 import { THEMES, parseColorToRgb, rgbToHsl } from '@/lib/ui/themes';
-import { submitQueueItem, type QueueType } from '@/lib/utils/queue-actions';
-import { notify } from '@/lib/utils/toast';
+import { isSafeCssColor } from '@/lib/utils/color';
+import { hostMatches } from '@/lib/utils/hosts';
+import { newId } from '@/lib/utils/ids';
+import { toSearchType } from '@/lib/utils/media-type';
+import { notify, toastInTab } from '@/lib/utils/toast';
 import { storage } from 'wxt/utils/storage';
 
 const STREMIO_POLL_ALARM = 'stremioTraktPoll';
+const FLUSH_ALARM = 'flushDaily';
+/** Exists only while a send is waiting, or an auto-send session may go idle. */
+const RETRY_ALARM = 'natSendRetry';
+const KANA = /[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ff\uff66-\uff9f]/;
+
+/** The watch page of a YouTube link, or null when it is not one. */
+function youtubeUrl(value: string | undefined): string | null {
+  if (!value) return null;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (!hostMatches(url.hostname, 'youtube.com') && !hostMatches(url.hostname, 'youtu.be')) return null;
+  const videoId = hostMatches(url.hostname, 'youtu.be')
+    ? url.pathname.slice(1).split('/')[0]
+    : url.searchParams.get('v') ?? url.pathname.match(/^\/(?:shorts|live|embed)\/([^/]+)/)?.[1];
+  return videoId ? `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}` : null;
+}
+
+/** The page address without query or fragment; a local file by its name only. */
+function pageAddress(value: string | undefined): string {
+  try {
+    const url = new URL(value ?? '');
+    if (url.protocol === 'file:') return `file:///${url.pathname.split('/').pop() ?? ''}`;
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin + url.pathname : 'https://unknown.invalid/';
+  } catch {
+    return 'https://unknown.invalid/';
+  }
+}
 
 export default defineBackground(() => {
   const actionAPI = browser.action || (browser as any).browserAction;
@@ -28,6 +72,30 @@ export default defineBackground(() => {
   (globalThis as any).__NT_APPEND_RAM_LOG__ = (entry: any) => {
     pushRamLog(entry);
   };
+
+  const service = createQueueService({
+    post: postLog,
+    config: () => configStorage.getValue(),
+    notify: (title, message, options) => notify(title, message, options),
+    now: () => Date.now(),
+    newId,
+  });
+  const host = createMessageHost(service, {
+    search: (mediaType, query) =>
+      mediaType === 'anime' || mediaType === 'movie' || mediaType === 'tv show'
+        ? searchMedia({ search: query, type: toSearchType(mediaType), perPage: 10 })
+        : searchReadingMedia(query, mediaType),
+    mediaHistory: getMediaHistory,
+    playlist: getPlaylist,
+    videoInfo: getVideoInfo,
+    importTrakt: () => importStremioFromTrakt({ force: true }),
+  });
+  // `bg` in this context calls the handlers directly.
+  (globalThis as any).__NAT_QUEUE_HOST__ = host;
+
+  // Queued first on the storage chain, so every later write sees migrated data.
+  const ready = migrate({ now: () => Date.now(), newId })
+    .catch((err) => reportError('Could not upgrade stored data', err));
 
   // Menus outlive the worker in MV3 but not a persistent background page, so
   // they are rebuilt on every start. Clearing first avoids the "duplicate id"
@@ -43,16 +111,29 @@ export default defineBackground(() => {
       id: 'log-yt-video',
       title: 'Log this video to NihongoTracker',
       documentUrlPatterns: ['*://*.youtube.com/*'],
-      contexts: ['link', 'page', 'video'],
+      contexts: ['page', 'video'],
+    });
+
+    // A link to a video, on any site.
+    browser.contextMenus.create({
+      id: 'log-yt-link',
+      title: 'Log linked video to NihongoTracker',
+      targetUrlPatterns: ['*://*.youtube.com/watch*', '*://*.youtube.com/shorts/*', '*://*.youtube.com/live/*', '*://youtu.be/*'],
+      contexts: ['link'],
     });
   }).catch((err) => reportError('Could not register context menus', err));
 
-  browser.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     try {
-      if (msg.action === 'SUBMIT_LOG') {
-        submitLog(msg.payload, msg.silent)
-          .then(res => sendResponse(res))
-          .catch(err => sendResponse({ success: false, error: err.message || 'Routing failed' }));
+      if (isProtocolAction(msg?.action)) {
+        const kind = senderKind(sender, browser.runtime.getURL(''));
+        ready
+          .then(() => host.handle(msg as Request, { kind: kind === 'unknown' ? 'content' : kind, tabId: sender.tab?.id }))
+          .then((reply) => {
+            sendResponse(reply);
+            scheduleRetrySync();
+          })
+          .catch((err) => sendResponse({ ok: false, success: false, error: String(err?.message ?? err) }));
         return true;
       }
 
@@ -74,36 +155,27 @@ export default defineBackground(() => {
       }
 
       if (msg.action === 'GET_ACTIVE_TAB_TITLE') {
-        browser.tabs.query({ active: true, currentWindow: true })
-          .then((tabs) => {
-            sendResponse({ title: tabs[0]?.title || '' });
+        // Only reader frames get the title, and only of their own tab.
+        configStorage.getValue()
+          .then((cfg) => {
+            const allowed = !!sender.url && !!findReaderByUrl(sender.url, cfg);
+            sendResponse({ title: allowed ? sender.tab?.title || '' : '' });
           })
           .catch(() => sendResponse({ title: '' }));
         return true; // Keep message channel open asynchronously
       }
 
       if (msg.action === 'NOTIFY') {
-        browser.tabs.query({ active: true, currentWindow: true })
-          .then((tabs) => {
-            if (tabs[0]?.id) {
-              browser.tabs.sendMessage(tabs[0].id, {
-                action: 'SHOW_TOAST',
-                title: msg.title,
-                message: msg.message,
-              }).catch(() => null);
-            }
-          })
-          .catch(() => null);
-
-        browser.runtime.sendMessage({
-          action: 'SHOW_TOAST',
-          title: msg.title,
-          message: msg.message,
-        }).catch(() => null);
+        const title = String(msg.title ?? '').slice(0, 200);
+        const message = String(msg.message ?? '').slice(0, 500);
+        void toastInTab(title, message, title === 'Error', sender.tab?.id);
+        browser.runtime.sendMessage({ action: 'SHOW_TOAST', title, message }).catch(() => null);
+        return;
       }
 
       if (msg.action === 'QUEUE_UPDATED') {
         refreshBadge();
+        scheduleRetrySync();
       }
 
       if (msg.action === 'GET_QUEUE_COUNT') {
@@ -158,85 +230,163 @@ export default defineBackground(() => {
     }
   });
 
-  browser.contextMenus.onClicked.addListener(async (info, tab) => {
-    if (info.menuItemId === 'log-yt-video') {
-      const url = info.linkUrl || info.pageUrl || tab?.url;
-      if (!url || !url.includes('youtube.com')) return;
+  /* ── Context menus ──────────────────────────────────────────────────────── */
 
-      try {
-        const data = await fetchYoutubeVideoInfo(url);
-        if (!data?.video) throw new Error('No video data found');
+  /** Report a direct log made from a menu. */
+  function announce(reply: { ok: boolean; error?: string } & Partial<LogDirectReplyFields>, tabId?: number) {
+    if (!reply.ok) notify('Error', reply.error ?? 'Log failed', { tabId });
+    else if (reply.logged) notify('Success', 'Log sent to NihongoTracker!', { tabId });
+    else notify('Error', `Could not send (${reply.error ?? 'no reply'}). The log is queued.`, { tabId });
+  }
 
-        const v = data.video;
-        const ch = data.channel;
-
-        await submitLog({
-          type: 'video',
-          mediaId: ch?.contentId || 'web-video',
-          description: v.title?.contentTitleNative || v.title?.contentTitleEnglish || 'YouTube Video',
-          time: Math.max(1, v.episodeDuration || 1),
+  async function logYoutubeVideo(url: string, tabId?: number) {
+    try {
+      const data = await fetchYoutubeVideoInfo(url);
+      if (!data?.video) throw new Error('No video data found');
+      const video = data.video;
+      const channel = data.channel;
+      await ready;
+      const reply = await host.handle({
+        action: 'LOG_DIRECT',
+        key: `nat:yt:${newId()}`,
+        log: {
+          kind: 'video',
+          url,
+          title: video.title?.contentTitleNative || video.title?.contentTitleEnglish || 'YouTube Video',
+          channelName: channel?.title?.contentTitleNative || channel?.title?.contentTitleEnglish || 'Unknown Channel',
+          channelId: channel?.contentId,
+          minutes: Math.max(1, video.episodeDuration || 1),
           date: new Date().toISOString(),
-          episodes: 0,
-          pages: 0,
-          private: false,
-          unknownDate: false,
-          mediaData: {
-            channelId: ch?.contentId || 'web-video',
-            channelTitle: ch?.title?.contentTitleNative || ch?.title?.contentTitleEnglish || 'Unknown Channel',
-            channelImage: ch?.contentImage,
-            channelDescription: ch?.description?.[0]?.description,
-          },
-        });
-      } catch (err: any) {
-        notify('Failed', err.message);
-      }
+        },
+      }, { kind: 'background', tabId });
+      announce(reply, tabId);
+    } catch (err) {
+      notify('Failed', err instanceof Error ? err.message : String(err), { tabId });
+    }
+  }
+
+  /** Minutes to log for a selection: the page's reading time, else an estimate from the reading speed. */
+  async function selectionTime(chars: number, page: any, cfg: TrackerConfig): Promise<{ minutes: number; usedMs: number }> {
+    // Reader pages count their own time in the reader session.
+    if (page?.tracked) return { minutes: 0, usedMs: 0 };
+    const activeMs = Number(page?.activeMs) || 0;
+    if (cfg.trackTime && activeMs > 0) {
+      return { minutes: Math.max(1, Math.round(activeMs / 60000)), usedMs: activeMs };
+    }
+    const stats = await storage.getItem<ReadingSpeedStats>('local:userStats');
+    return { minutes: Math.max(1, Math.round((chars / estimateReadingSpeed(stats, cfg)) * 60)), usedMs: 0 };
+  }
+
+  async function logSelection(info: { selectionText?: string; frameId?: number; pageUrl?: string }, tab: { id?: number; title?: string; url?: string }) {
+    const tabId = tab.id!;
+    const selection = info.selectionText!;
+    const chars = countJapanese(selection);
+    if (chars === 0) {
+      notify('No Japanese Found', 'Selection had no Japanese characters.', { tabId });
       return;
     }
 
-    if (info.menuItemId !== 'log-text' || !info.selectionText || !tab?.id) return;
-
-    const count = info.selectionText.replace(JP_ALL_RE, '').length;
-    if (count === 0) {
-      notify('No Japanese Found', 'Selection had no Japanese characters.');
-      return;
+    const frameId = info.frameId ?? 0;
+    let page: any;
+    try {
+      page = await browser.tabs.sendMessage(tabId, { action: 'GET_PAGE_READING' }, { frameId });
+    } catch {
+      /* No content script there (restricted page). */
     }
-
-    const pageTitle = tab.title ?? 'Unknown Title';
-    const pageUrl = tab.url ?? 'Unknown URL';
-    let timeMinutes = 0;
-    const config = await configStorage.getValue();
-
-    if (config.trackTime) {
+    if (!page) {
+      // Trackers that only know the older message report whole minutes.
       try {
-        const resp = await browser.tabs.sendMessage(tab.id, { action: 'GET_ACTIVE_TIME' });
-        timeMinutes = resp?.minutes ?? 0;
+        const legacy = await browser.tabs.sendMessage(tabId, { action: 'GET_ACTIVE_TIME' });
+        if (legacy?.minutes) page = { activeMs: legacy.minutes * 60000 };
       } catch {
-        /* No reading tracker in that tab (restricted page): log the selection without a time. */
+        /* As above: log without a tracked time. */
       }
     }
+    if (String(page?.lang ?? '').toLowerCase().startsWith('zh') && !KANA.test(selection)) {
+      notify('No Japanese Found', 'The selection looks Chinese.', { tabId });
+      return;
+    }
 
-    await submitLog({
-      type: 'reading',
-      mediaData: {
-        contentId: pageTitle,
-        contentTitleNative: pageTitle,
-        contentTitleEnglish: pageUrl,
-        type: 'web',
+    const cfg = await configStorage.getValue();
+    const { minutes, usedMs } = await selectionTime(chars, page, cfg);
+    await ready;
+    const reply = await host.handle({
+      action: 'LOG_DIRECT',
+      key: `nat:sel:${newId()}`,
+      log: {
+        kind: 'web',
+        title: tab.title || 'Unknown Title',
+        url: pageAddress(info.pageUrl ?? tab.url),
+        chars,
+        minutes,
+        date: new Date().toISOString(),
       },
-      description: `'${pageTitle}' from '${pageUrl}'`,
-      chars: count,
-      time: timeMinutes,
-      date: new Date().toISOString(),
-      episodes: 0,
-      pages: 0,
-      private: false,
-      tags: [],
-    });
+    }, { kind: 'background', tabId });
+    // The time is in the log now, sent or queued.
+    if (reply.ok && usedMs > 0) {
+      browser.tabs.sendMessage(tabId, { action: 'CONSUME_PAGE_READING', ms: usedMs }, { frameId }).catch(() => null);
+    }
+    announce(reply, tabId);
+  }
+
+  browser.contextMenus.onClicked.addListener(async (info, tab) => {
+    if (info.menuItemId === 'log-yt-video' || info.menuItemId === 'log-yt-link') {
+      const url = info.menuItemId === 'log-yt-link'
+        ? youtubeUrl(info.linkUrl)
+        : youtubeUrl(info.pageUrl) ?? youtubeUrl(tab?.url);
+      if (url) await logYoutubeVideo(url, tab?.id);
+      return;
+    }
+    if (info.menuItemId !== 'log-text' || !info.selectionText || !tab?.id) return;
+    try {
+      await logSelection(info, tab);
+    } catch (err) {
+      await reportError('Could not log the selection', err);
+      notify('Error', 'Could not log the selection', { tabId: tab.id });
+    }
+  });
+
+  /* ── Sending: retries, idle auto-send sessions, closed tabs ─────────────── */
+
+  let retrying: Promise<void> | null = null;
+
+  /** Finish and retry sends; one run at a time. */
+  function runRetries(): Promise<void> {
+    retrying ??= (async () => {
+      try {
+        await service.resumePending();
+        await service.sendIdle();
+      } catch (err) {
+        await reportError('Retrying queued logs failed', err);
+      } finally {
+        retrying = null;
+        scheduleRetrySync();
+      }
+    })();
+    return retrying;
+  }
+
+  let retrySync: Promise<unknown> = Promise.resolve();
+
+  function scheduleRetrySync() {
+    retrySync = retrySync.then(async () => {
+      if (!browser.alarms) return;
+      const needed = await service.needsRetryAlarm(await configStorage.getValue());
+      const existing = await browser.alarms.get(RETRY_ALARM);
+      if (needed && !existing) await browser.alarms.create(RETRY_ALARM, { periodInMinutes: 1 });
+      else if (!needed && existing) await browser.alarms.clear(RETRY_ALARM);
+    }).catch((err) => reportError('Could not schedule retries', err));
+  }
+
+  browser.tabs.onRemoved.addListener((tabId) => {
+    ready
+      .then(() => service.tabClosed(tabId))
+      .then(() => scheduleRetrySync())
+      .catch((err) => reportError('Could not send the closed tab’s videos', err));
   });
 
   /* ── End-of-day auto-send ───────────────────────────────────────────────── */
 
-  const FLUSH_ALARM = 'flushDaily';
   let flushInFlight = false;
 
   const localDayKey = (date: Date) =>
@@ -259,27 +409,19 @@ export default defineBackground(() => {
     }).catch(() => null);
   }
 
-  /** When the item was last worked on: its newest session, or its own date. */
-  function lastActivityTime(item: any): number {
-    const times = [item.date, ...(item.sessions ?? []).map((s: any) => s.date)]
-      .map((date) => new Date(date).getTime())
-      .filter((time) => !Number.isNaN(time));
-    return times.length > 0 ? Math.max(...times) : 0;
-  }
-
   /**
    * Send what the end of the day should have sent.
    *
    * At 23:59 that is the whole queue. At any other time (the browser was closed
    * at 23:59, so this runs at the next start) it is everything from before
    * today — which is also how items left behind on earlier days get caught up.
-   * Each covered day is attempted once, so an item the server keeps rejecting
-   * is not retried every time the worker wakes up.
+   * Each covered day is attempted once; network failures are retried later.
    */
   async function runEndOfDayFlush() {
     if (flushInFlight) return;
     flushInFlight = true;
     try {
+      await ready;
       const cfg = await configStorage.getValue();
       if (!cfg.autoSendEndOfDay || !cfg.apiKey) return;
 
@@ -290,37 +432,16 @@ export default defineBackground(() => {
       const coveredDay = localDayKey(new Date(cutoff));
 
       if ((await storage.getItem(LAST_FLUSH_DATE_KEY)) === coveredDay) return;
-
-      const totals = { sent: 0, failed: 0 };
-      const queues: Array<[QueueType, { getValue(): Promise<any[]> }]> = [
-        ['reading', readingQueueStorage],
-        ['video', videoQueueStorage],
-        ['stremio', stremioQueueStorage],
-      ];
-
-      for (const [type, queue] of queues) {
-        for (const item of await queue.getValue()) {
-          if (lastActivityTime(item) > cutoff) continue;
-          try {
-            // Each item is settled as it is sent, so anything queued while the
-            // flush is running is left untouched.
-            const result = await submitQueueItem(item, type, { silent: true });
-            totals.sent += result.sent;
-            totals.failed += result.failed;
-          } catch (err) {
-            totals.failed++;
-            await reportError(`End-of-day send failed for a ${type} item`, err);
-          }
-        }
-      }
-
       await storage.setItem(LAST_FLUSH_DATE_KEY, coveredDay);
-      refreshBadge();
 
-      if (totals.failed > 0) {
-        notify('End-of-day send failed', `${totals.failed} queued ${totals.failed === 1 ? 'log' : 'logs'} could not be sent and stayed in the queue.`);
-      } else if (totals.sent > 0) {
-        notify('Queue sent', `${totals.sent} queued ${totals.sent === 1 ? 'log was' : 'logs were'} sent to NihongoTracker.`);
+      const result = await service.endOfDay(cutoff);
+      refreshBadge();
+      scheduleRetrySync();
+
+      if (result.failed > 0) {
+        notify('End-of-day send failed', `${result.failed} queued ${result.failed === 1 ? 'log' : 'logs'} could not be sent and stayed in the queue.`);
+      } else if (result.sent > 0) {
+        notify('Queue sent', `${result.sent} queued ${result.sent === 1 ? 'log was' : 'logs were'} sent to NihongoTracker.`);
       }
     } catch (err) {
       await reportError('End-of-day send failed', err);
@@ -356,7 +477,14 @@ export default defineBackground(() => {
 
     browser.alarms.onAlarm.addListener(async (alarm) => {
       if (alarm.name === STREMIO_POLL_ALARM) {
+        await ready;
         await pollStremioTrakt(true);
+        scheduleRetrySync();
+        return;
+      }
+      if (alarm.name === RETRY_ALARM) {
+        await ready;
+        await runRetries();
         return;
       }
       if (alarm.name !== FLUSH_ALARM) return;
@@ -388,6 +516,8 @@ export default defineBackground(() => {
     }
   }
 
+  /* ── Toolbar badge and icon ─────────────────────────────────────────────── */
+
   const refreshBadge = () => {
     Promise.all([
       configStorage.getValue(),
@@ -395,7 +525,7 @@ export default defineBackground(() => {
       readingQueueStorage.getValue(),
       stremioQueueStorage.getValue()
     ]).then(([cfg, videoQueue, readingQueue, stremioQueue]) => {
-      if (cfg?.showTotalInBadge !== false) {
+      if ((cfg?.showQueueCountOnIcon ?? cfg?.showTotalInBadge) !== false) {
         const count = (videoQueue?.length || 0) + (readingQueue?.length || 0) + (stremioQueue?.length || 0);
         actionAPI.setBadgeText({ text: count > 0 ? String(count) : '' });
         actionAPI.setBadgeBackgroundColor({ color: '#f38ba8' });
@@ -407,10 +537,12 @@ export default defineBackground(() => {
 
   refreshBadge();
 
-  async function updateExtensionIcon(colors: any, isBackgroundDark: boolean) {
-    const accentColor = colors?.accent || '#f0b429';
-    const accentHoverColor = colors?.accentHover || '#ffd060';
-    const logoTextColor = colors?.logoText || '#f4f4f3';
+  async function updateExtensionIcon(colors: any) {
+    // Theme colours can come from shared theme codes: anything but a colour is ignored.
+    const color = (value: unknown, fallback: string) => (isSafeCssColor(value) ? value : fallback);
+    const accentColor = color(colors?.accent, '#f0b429');
+    const accentHoverColor = color(colors?.accentHover, '#ffd060');
+    const logoTextColor = color(colors?.logoText, '#f4f4f3');
 
     const createCanvas = (size: number) => {
       if (typeof document !== 'undefined') {
@@ -492,8 +624,16 @@ export default defineBackground(() => {
       }
     }
 
-    if (colors) await updateExtensionIcon(colors, isBackgroundDark);
+    if (colors) await updateExtensionIcon(colors);
   }
+
+  /* ── Startup ────────────────────────────────────────────────────────────── */
+
+  restoreRamLogs().catch(() => null);
+
+  ready
+    .then(() => runRetries())
+    .catch((err) => reportError('Could not finish queued sends', err));
 
   configStorage.getValue().then((val) => {
     updateIconForConfig(val || {}).catch((err) => reportError('Could not update the toolbar icon', err));
@@ -501,7 +641,7 @@ export default defineBackground(() => {
     // Catch up on what was watched while the browser was closed. Unforced: the
     // worker restarts many times an hour and must not poll Trakt on each start.
     void syncStremioAlarm(val || {});
-    void pollStremioTrakt(false);
+    void ready.then(() => pollStremioTrakt(false));
     // And on anything the end-of-day send missed because the browser was closed.
     void runEndOfDayFlush();
   }).catch((err) => reportError('Could not read the configuration at startup', err));
@@ -510,11 +650,16 @@ export default defineBackground(() => {
     if (newVal) {
       await updateIconForConfig(newVal);
       refreshBadge();
+      scheduleRetrySync();
       await syncStremioAlarm(newVal);
     }
   });
 
-  videoQueueStorage.watch(() => refreshBadge());
-  readingQueueStorage.watch(() => refreshBadge());
-  stremioQueueStorage.watch(() => refreshBadge());
+  const queueChanged = () => {
+    refreshBadge();
+    scheduleRetrySync();
+  };
+  videoQueueStorage.watch(queueChanged);
+  readingQueueStorage.watch(queueChanged);
+  stremioQueueStorage.watch(queueChanged);
 });

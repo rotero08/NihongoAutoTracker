@@ -3,6 +3,7 @@ import { READER_COLORS_PREFIX } from '@/lib/constants';
 import { addDebugLog } from '@/lib/storage/debug';
 import { injectThemeStyles } from '@/lib/ui/reader-overlay';
 import { applyCustomThemeToDoc, applyThemeToDocument, clearCustomThemeFromDoc, hslToRgb, parseColorToRgb, resolveThemeColors, rgbToHsl } from '@/lib/ui/themes';
+import { sanitizeColors } from '@/lib/utils/color';
 import { browser } from 'wxt/browser';
 
 let _cachedThemeColors: any = null;
@@ -21,58 +22,20 @@ export function clearThemeDetectionCache() {
   _isAccentCached = false;
 }
 
-/**
- * Performant utility function to suppress custom layout mutation alerts while
- * dynamically updating stylesheet structures across root elements. Supports
- * both synchronous and asynchronous functions by holding the lock until settlement.
- */
-function runWithThemeLock<T>(fn: () => T): T {
-  if (typeof window === 'undefined') {
-    return fn();
-  }
-  (window as any).__nt_applying_theme__ = true;
-  try {
-    const result = fn();
-    if (result instanceof Promise) {
-      return result.finally(() => {
-        // Keep lock active through the macro-task transition after async resolution
-        setTimeout(() => {
-          (window as any).__nt_applying_theme__ = false;
-          // Safely notify the content script to perform layout & cache sweep post-lock release
-          if (typeof document !== 'undefined') {
-            document.dispatchEvent(new CustomEvent('nt-theme-lock-released'));
-          }
-        }, 100);
-      }) as any;
-    } else {
-      setTimeout(() => {
-        (window as any).__nt_applying_theme__ = false;
-        if (typeof document !== 'undefined') {
-          document.dispatchEvent(new CustomEvent('nt-theme-lock-released'));
-        }
-      }, 100);
-      return result;
-    }
-  } catch (e) {
-    (window as any).__nt_applying_theme__ = false;
-    throw e;
-  }
-}
-
 export function getActiveThemeName(cfg: any): string {
   const adapter = getActiveReaderAdapter();
   if (adapter) {
-    let override: string | undefined;
-    if (adapter.hostname === 'reader.ttsu.app') {
-      override = cfg.ttuThemeOverride;
-    } else if (adapter.hostname === 'app.yatsu.moe') {
-      override = cfg.yatsuThemeOverride;
-    } else if (adapter.hostname === 'manga.manabe.es') {
-      override = cfg.yomiyasuThemeOverride || cfg.manabeThemeOverride;
-    }
+    const override: string | undefined = adapter.id === 'ttsu' ? cfg.ttuThemeOverride
+      : adapter.id === 'yatsu' ? cfg.yatsuThemeOverride
+        : cfg.yomiyasuThemeOverride || cfg.manabeThemeOverride;
     if (override && override !== 'global') return override;
   }
   return cfg.theme ?? 'nihongo';
+}
+
+/** The variables of a custom theme are only ever taken off a reader page's root. */
+function clearReaderTheme() {
+  if (getActiveReaderAdapter()) clearCustomThemeFromDoc();
 }
 
 export function getCustomColorsForSite(cfg: any): any {
@@ -88,7 +51,7 @@ export function adjustLightness(rgb: { r: number, g: number, b: number }, offset
   return `rgb(${Math.round(r)}, ${Math.round(g)}, ${Math.round(b)})`;
 }
 
-function isValidAccent(rgb: { r: number, g: number, b: number }, isDark: boolean): boolean {
+function isValidAccent(rgb: { r: number, g: number, b: number }): boolean {
   const hsl = rgbToHsl(rgb.r, rgb.g, rgb.b);
 
   if (hsl.s < 35) return false;
@@ -97,7 +60,7 @@ function isValidAccent(rgb: { r: number, g: number, b: number }, isDark: boolean
   return true;
 }
 
-function findDOMAccentColor(isDark: boolean): string | null {
+function findDOMAccentColor(): string | null {
   const now = Date.now();
   if (_isAccentCached && (now - _lastAccentCheckTime) < ACCENT_CACHE_TTL) {
     return _cachedAccentColor;
@@ -108,12 +71,12 @@ function findDOMAccentColor(isDark: boolean): string | null {
   const rootStyle = window.getComputedStyle(document.documentElement);
   const bodyStyle = window.getComputedStyle(document.body);
 
-  const host = typeof window !== 'undefined' ? window.location.hostname : '';
+  const reader = getActiveReaderAdapter()?.id;
   let cssVars: string[] = [];
 
-  if (host.includes('yatsu.moe')) {
+  if (reader === 'yatsu') {
     cssVars = ['--yatsu-accent', '--color-accent', '--accent-color', '--theme-accent'];
-  } else if (host.includes('ttsu.app') || host.includes('manabe.es') || host.includes('yomiyasu')) {
+  } else if (reader) {
     cssVars = ['--color-accent', '--ttu-color-accent', '--ttu-accent', '--accent-color', '--accent', '--color-primary'];
   } else {
     cssVars = [
@@ -136,7 +99,7 @@ function findDOMAccentColor(isDark: boolean): string | null {
     }
     if (val) {
       const rgb = parseColorToRgb(val);
-      if (isValidAccent(rgb, isDark)) {
+      if (isValidAccent(rgb)) {
         _cachedAccentColor = val;
         return val;
       }
@@ -155,7 +118,7 @@ export function detectReaderThemeColors(): any {
 
   try {
     const root = document.documentElement;
-    const shadowedProps = [
+    const shadowedProps = !getActiveReaderAdapter() ? [] : [
       '--color-background',
       '--color-text',
       '--color-accent',
@@ -165,11 +128,11 @@ export function detectReaderThemeColors(): any {
       'background-color',
       'color'
     ];
-    const savedValues: Record<string, string> = {};
+    const savedValues: Array<[string, string, string]> = [];
     for (const prop of shadowedProps) {
       const val = root.style.getPropertyValue(prop);
       if (val) {
-        savedValues[prop] = val;
+        savedValues.push([prop, val, root.style.getPropertyPriority(prop)]);
         root.style.removeProperty(prop);
       }
     }
@@ -239,8 +202,8 @@ export function detectReaderThemeColors(): any {
     }
 
     // Restore our inline variables immediately after querying raw computed styles
-    for (const [prop, val] of Object.entries(savedValues)) {
-      root.style.setProperty(prop, val);
+    for (const [prop, val, priority] of savedValues) {
+      root.style.setProperty(prop, val, priority);
     }
 
     const parsedBg = parseColorToRgb(bgColor || '#07070e');
@@ -303,13 +266,12 @@ export function detectReaderThemeColors(): any {
       accent = isDark ? '#f0b429' : '#d97706';
     }
 
-    const host = typeof window !== 'undefined' ? window.location.hostname : '';
-    const isKnownReader = host.includes('ttsu.app') || host.includes('yatsu.moe') || host.includes('manabe.es');
+    const isKnownReader = !!getActiveReaderAdapter();
 
     // Bypass DOM accent lookups on TTSU, Yatsu, and Yomiyasu completely.
     // This allows the engine to generate beautiful, contrast-optimized dynamic analogous accents
     // directly from the background, completely bypassing clashing native brand teal-blue variables.
-    const extractedAccent = isKnownReader ? null : findDOMAccentColor(isDark);
+    const extractedAccent = isKnownReader ? null : findDOMAccentColor();
     
     if (extractedAccent) {
       const rgbExtracted = parseColorToRgb(extractedAccent);
@@ -346,7 +308,8 @@ export function detectReaderThemeColors(): any {
     const successGreen = hslToRgb(greenHsl.h, greenHsl.s, greenHsl.l);
     const success = `rgb(${successGreen.r}, ${successGreen.g}, ${successGreen.b})`;
 
-    const detectedColors = {
+    // Page CSS variables are raw text and end up in style sheets: keep colours only.
+    const detectedColors = sanitizeColors({
       background,
       surface,
       surfaceAlt,
@@ -357,7 +320,7 @@ export function detectReaderThemeColors(): any {
       accent,
       accentHover,
       success
-    };
+    }, { text: `rgb(${parsedText.r}, ${parsedText.g}, ${parsedText.b})` });
 
     _cachedThemeColors = detectedColors;
     _lastThemeDetectionTime = now;
@@ -367,166 +330,53 @@ export function detectReaderThemeColors(): any {
   }
 }
 
-export function updateActiveThemeStyles(themeName: string, cfg: any) {
-  runWithThemeLock(() => {
+/** Theme the reader page and the tracker button (which has to exist by now). */
+export async function applyActiveTheme(cfg: any): Promise<void> {
+  try {
+    const themeName = getActiveThemeName(cfg);
+    const font = cfg.font ?? 'sans';
     const useStaticInPageLogo = cfg.useStaticInPageLogo === true;
-    if (themeName === 'match-reader') {
-      const detectedColors = detectReaderThemeColors();
-      if (detectedColors) {
-        const host = window.location.hostname;
-        browser.storage.local.set({
-          [`${READER_COLORS_PREFIX}${host}`]: detectedColors,
-          [`readerColors:${host}`]: detectedColors
-        }).catch(() => { });
+    let colors: any = null;
 
-        applyCustomThemeToDoc(detectedColors);
-        applyThemeToDocument("dark-amber", cfg.font ?? "sans", detectedColors, { useStaticInPageLogo });
-        injectThemeStyles('custom', cfg.font ?? 'sans');
-      } else {
-        clearCustomThemeFromDoc();
-        applyThemeToDocument(cfg.theme ?? 'dark-amber', cfg.font ?? 'sans', undefined, { useStaticInPageLogo });
-        injectThemeStyles(cfg.theme ?? 'dark-amber', cfg.font ?? 'sans');
+    if (themeName === 'match-reader') {
+      const host = window.location.hostname;
+      const keys = [`${READER_COLORS_PREFIX}${host}`, `readerColors:${host}`];
+      const stored = (await browser.storage.local.get(keys).catch(() => ({}))) as Record<string, any>;
+      const cached = stored[keys[0]] || stored[keys[1]];
+      colors = detectReaderThemeColors();
+      if (colors) {
+        const parsedBg = parseColorToRgb(colors.background);
+        const isDarkBg = rgbToHsl(parsedBg.r, parsedBg.g, parsedBg.b).l < 50;
+        // Before the book has rendered only the default accent is found: keep the last one.
+        if (colors.accent === (isDarkBg ? '#f0b429' : '#d97706') && cached?.accent) {
+          colors.accent = cached.accent;
+          colors.accentHover = cached.accentHover || colors.accentHover;
+        }
+        if (!cached || cached.background !== colors.background || cached.text !== colors.text || cached.accent !== colors.accent) {
+          await browser.storage.local.set({ [keys[0]]: colors, [keys[1]]: colors });
+        }
       }
     } else if (themeName.startsWith('custom-') || themeName.startsWith('custom_') || themeName === 'custom') {
-      const colors = getCustomColorsForSite(cfg);
-      if (colors) {
-        applyCustomThemeToDoc(colors);
-        applyThemeToDocument("dark-amber", cfg.font ?? "sans", colors, { useStaticInPageLogo });
-        injectThemeStyles('custom', cfg.font ?? 'sans');
-      } else {
-        clearCustomThemeFromDoc();
-        applyThemeToDocument('dark-amber', cfg.font ?? 'sans', undefined, { useStaticInPageLogo });
-        injectThemeStyles('dark-amber', cfg.font ?? 'sans');
-      }
+      colors = getCustomColorsForSite(cfg);
     } else {
-      clearCustomThemeFromDoc();
-      applyThemeToDocument(themeName, cfg.font ?? 'sans', undefined, { useStaticInPageLogo });
-      injectThemeStyles(themeName, cfg.font ?? 'sans');
+      clearReaderTheme();
+      applyThemeToDocument(themeName, font, undefined, { useStaticInPageLogo });
+      injectThemeStyles(themeName, font);
+      return;
     }
-  });
-}
 
-export async function applyActiveTheme(cfg: any): Promise<void> {
-  return runWithThemeLock(async () => {
-    try {
-      let themeName = cfg.theme ?? 'dark-amber';
-      let customColors = undefined;
-
-      const isExtensionPage = typeof window !== 'undefined' &&
-        (window.location.protocol.startsWith('chrome-extension') || window.location.protocol.startsWith('moz-extension'));
-
-      if (isExtensionPage) {
-        const tabs = await browser.tabs.query({ active: true, currentWindow: true });
-        const activeTab = tabs[0];
-        if (activeTab && activeTab.url) {
-          const urlObj = new URL(activeTab.url);
-          const host = urlObj.hostname;
-
-          const { READER_ADAPTERS } = await import('@/lib/adapters/readers');
-          const adapter = READER_ADAPTERS.find(a => host.includes(a.hostname));
-
-          if (adapter && cfg.syncPopupWithReaderTheme !== false) {
-            let override: string | undefined;
-            if (adapter.hostname === 'reader.ttsu.app') {
-              override = cfg.ttuThemeOverride;
-            } else if (adapter.hostname === 'app.yatsu.moe') {
-              override = cfg.yatsuThemeOverride;
-            } else if (adapter.hostname === 'manga.manabe.es') {
-              override = cfg.yomiyasuThemeOverride || cfg.manabeThemeOverride;
-            }
-
-            if (override && override !== 'global') {
-              themeName = override;
-            }
-
-            if (themeName === 'match-reader') {
-              const stored = await browser.storage.local.get([`${READER_COLORS_PREFIX}${host}`, `readerColors:${host}`]);
-              customColors = stored[`${READER_COLORS_PREFIX}${host}`] || stored[`readerColors:${host}`];
-            }
-          }
-        }
-      } else {
-        themeName = getActiveThemeName(cfg);
-        if (themeName.startsWith('custom-') || themeName.startsWith('custom_') || themeName === 'custom') {
-          customColors = getCustomColorsForSite(cfg);
-        } else if (themeName === 'match-reader') {
-          customColors = detectReaderThemeColors();
-        }
-      }
-
-      const useStaticInPageLogo = cfg.useStaticInPageLogo === true;
-
-      if (themeName === 'match-reader' && !isExtensionPage) {
-        const host = window.location.hostname;
-        const stored = (await browser.storage.local.get([`${READER_COLORS_PREFIX}${host}`, `readerColors:${host}`]).catch(() => ({}))) as Record<string, any>;
-        const cachedColors = stored[`${READER_COLORS_PREFIX}${host}`] || stored[`readerColors:${host}`];
-
-        const detectedColors = detectReaderThemeColors();
-        if (detectedColors) {
-          const parsedBg = parseColorToRgb(detectedColors.background);
-          const hslBg = rgbToHsl(parsedBg.r, parsedBg.g, parsedBg.b);
-          const isDarkBg = hslBg.l < 50;
-          const defaultAccent = isDarkBg ? '#f0b429' : '#d97706';
-
-          if (detectedColors.accent === defaultAccent && cachedColors?.accent) {
-            detectedColors.accent = cachedColors.accent;
-            detectedColors.accentHover = cachedColors.accentHover || detectedColors.accentHover;
-          }
-
-          const colorsHaveChanged = !cachedColors ||
-            cachedColors.background !== detectedColors.background ||
-            cachedColors.text !== detectedColors.text ||
-            cachedColors.accent !== detectedColors.accent;
-
-          if (colorsHaveChanged) {
-            await browser.storage.local.set({
-              [`${READER_COLORS_PREFIX}${host}`]: detectedColors,
-              [`readerColors:${host}`]: detectedColors
-            });
-          }
-
-          applyCustomThemeToDoc(detectedColors);
-          applyThemeToDocument("dark-amber", cfg.font ?? "sans", detectedColors, { useStaticInPageLogo });
-          injectThemeStyles('custom', cfg.font ?? 'sans');
-        } else {
-          clearCustomThemeFromDoc();
-          applyThemeToDocument(cfg.theme ?? 'dark-amber', cfg.font ?? 'sans', undefined, { useStaticInPageLogo });
-          injectThemeStyles('dark-amber', cfg.font ?? 'sans');
-        }
-      } else if (themeName === 'match-reader' && isExtensionPage && customColors) {
-        applyThemeToDocument("dark-amber", cfg.font ?? "sans", customColors, { useStaticInPageLogo });
-      } else if (themeName.startsWith('custom-') || themeName.startsWith('custom_') || themeName === 'custom') {
-        const colors = isExtensionPage ? customColors : getCustomColorsForSite(cfg);
-        if (colors) {
-          applyCustomThemeToDoc(colors);
-          applyThemeToDocument("dark-amber", cfg.font ?? "sans", colors, { useStaticInPageLogo });
-          injectThemeStyles('custom', cfg.font ?? 'sans');
-        } else {
-          clearCustomThemeFromDoc();
-          applyThemeToDocument('dark-amber', cfg.font ?? 'sans', undefined, { useStaticInPageLogo });
-          injectThemeStyles('dark-amber', cfg.font ?? 'sans');
-        }
-      } else {
-        clearCustomThemeFromDoc();
-        applyThemeToDocument(themeName, cfg.font ?? 'sans', undefined, { useStaticInPageLogo });
-        injectThemeStyles(themeName, cfg.font ?? 'sans');
-      }
-    } catch (err) {
-      // A failed re-theme leaves the previous colours in place; record why.
-      void addDebugLog('WARN', 'Theme', 'Could not apply the updated reader theme', err);
+    if (colors) {
+      applyCustomThemeToDoc(colors);
+      applyThemeToDocument('dark-amber', font, colors, { useStaticInPageLogo });
+      injectThemeStyles('custom', font, colors);
+    } else {
+      const fallback = themeName === 'match-reader' ? (cfg.theme ?? 'dark-amber') : 'dark-amber';
+      clearReaderTheme();
+      applyThemeToDocument(fallback, font, undefined, { useStaticInPageLogo });
+      injectThemeStyles(fallback, font);
     }
-  });
-}
-
-export function getReaderConfig(cfg: any) {
-  const safeCfg = cfg || {};
-  const adapter = getActiveReaderAdapter();
-  const autoSave = safeCfg.readerAutoSave ?? safeCfg.ttuAutoSave ?? true;
-  const directSend = safeCfg.readerDirectSend ?? safeCfg.ttuDirectSend ?? false;
-
-  let enabled = safeCfg.ttuEnabled ?? true;
-  if (adapter) {
-    enabled = adapter.isEnabled(safeCfg);
+  } catch (err) {
+    // A failed re-theme leaves the previous colours in place; record why.
+    void addDebugLog('WARN', 'Theme', 'Could not apply the updated reader theme', err);
   }
-  return { enabled, autoSave, directSend };
 }

@@ -1,6 +1,6 @@
 import type { TrackerConfig, VideoSiteAdapter } from '@/lib/types';
+import { hostMatches } from '@/lib/utils/hosts';
 import { stripVideoTitle } from '@/lib/utils/text-parsing';
-import { cleanUrl } from '@/lib/utils/url';
 import {
   getSpokenLanguage,
   isForeignSubtitledContent,
@@ -17,6 +17,18 @@ import {
 
 const MUSIC_HOST = 'music.youtube.com';
 const MUSIC_CATEGORY = 'Music';
+
+const isMusicHost = () => window.location.hostname === MUSIC_HOST;
+const isYouTube = () => hostMatches(window.location.hostname, 'youtube.com');
+
+/**
+ * The video being played. YouTube Music keeps playing while its URL moves
+ * between pages, so its player data says which song it is.
+ */
+function playingVideoId(): string | null {
+  if (isMusicHost()) return getPlayerSnapshot(null)?.videoId ?? getYouTubeVideoId();
+  return getYouTubeVideoId();
+}
 
 function factsFromSnapshot(snapshot: YouTubePlayerSnapshot): VideoFacts {
   return {
@@ -71,7 +83,7 @@ function factsFromDom(videoId: string | null): VideoFacts | null {
 }
 
 function getVideoFacts(): VideoFacts | null {
-  const videoId = getYouTubeVideoId();
+  const videoId = playingVideoId();
   const snapshot = getPlayerSnapshot(videoId);
   return snapshot ? factsFromSnapshot(snapshot) : factsFromDom(videoId);
 }
@@ -91,27 +103,33 @@ export const youtubeAdapter: VideoSiteAdapter = {
     return true;
   },
 
-  getChannelId: getYouTubeChannelId,
-  getChannelName: getChannelNameFallback,
+  async getChannelId(): Promise<string | null> {
+    const playing = isMusicHost() ? getPlayerSnapshot(null) : null;
+    return playing?.channelId || getYouTubeChannelId();
+  },
+
+  async getChannelName(): Promise<string> {
+    const playing = isMusicHost() ? getPlayerSnapshot(null) : null;
+    return playing?.author || getChannelNameFallback();
+  },
 
   isMusic(): boolean {
-    const host = window.location.hostname;
-    if (host === MUSIC_HOST) return true;
-    if (!host.includes('youtube.com')) return false;
+    if (isMusicHost()) return true;
+    if (!isYouTube()) return false;
 
     const facts = getVideoFacts();
     return !!facts && isMusicContent(facts);
   },
 
   isLikelyJapanese(): boolean {
-    if (!window.location.hostname.includes('youtube.com')) return false;
+    if (!isYouTube()) return false;
 
     const facts = getVideoFacts();
     return !!facts && isJapaneseContent(facts);
   },
 
   isForeignSubtitled(): boolean {
-    if (!window.location.hostname.includes('youtube.com')) return false;
+    if (!isYouTube()) return false;
 
     const facts = getVideoFacts();
     return !!facts && isForeignSubtitledContent(facts);
@@ -122,12 +140,14 @@ export const youtubeAdapter: VideoSiteAdapter = {
   },
 
   getVideoTitle(): string {
-    return getPlayerSnapshot()?.title ?? '';
+    return getPlayerSnapshot(playingVideoId())?.title ?? '';
   },
 
   getTrackingUrl(vid: HTMLVideoElement): string | null {
-    // YouTube Music keeps playing while its URL moves between pages; it is keyed as before.
-    if (window.location.hostname === MUSIC_HOST) return cleanUrl(window.location.href);
+    if (isMusicHost()) {
+      const playing = playingVideoId();
+      return playing ? watchUrl(playing) : null;
+    }
 
     // Hover previews play in their own player; only the main one is "the video".
     const mainPlayer = document.getElementById('movie_player');
@@ -147,8 +167,7 @@ export const youtubeAdapter: VideoSiteAdapter = {
   },
 
   getTimestampContainer(vid: HTMLVideoElement): HTMLElement | null {
-    const host = window.location.hostname;
-    if (host.includes('youtube.com')) {
+    if (isYouTube()) {
       const el = document.querySelector('.ytp-left-controls') as HTMLElement;
       if (el) return el;
     }
@@ -158,8 +177,7 @@ export const youtubeAdapter: VideoSiteAdapter = {
   },
 
   isAdPlaying(doc: Document): boolean {
-    const host = window.location.hostname;
-    if (host.includes('youtube.com')) {
+    if (isYouTube()) {
       return !!doc.querySelector(
         '.ad-showing, .ad-interrupting, .html5-video-player.ad-showing, .html5-video-player.ad-interrupting'
       );

@@ -13,7 +13,9 @@
  *
  * Both are free community services. Neither is ever allowed to fail an import:
  * an unreachable service is reported once, skipped for a few minutes, and the
- * lookup resolves to `unknown` so the caller can degrade to a title search.
+ * lookup resolves to `unknown`. The caller then leaves animation for a later
+ * import (a title search would guess the wrong entry) and treats the rest as
+ * not anime.
  */
 
 import { addDebugLog } from '@/lib/storage/debug';
@@ -77,7 +79,7 @@ function createService(name: string) {
         return await res.json();
       } catch (err) {
         unavailableUntil = Date.now() + OUTAGE_BACKOFF_MS;
-        await addDebugLog('WARN', 'AnimeMapping', `${name} is unavailable; falling back to title matching for anime`, err);
+        await addDebugLog('WARN', 'AnimeMapping', `${name} is unavailable; anime cannot be identified for now`, err);
         return undefined;
       }
     },

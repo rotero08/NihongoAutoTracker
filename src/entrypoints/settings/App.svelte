@@ -16,6 +16,7 @@
   import OverlayTab from "@/components/settings/tabs/OverlayTab.svelte";
   import StremioTab from "@/components/settings/tabs/StremioTab.svelte";
   import ReadersTab from "@/components/settings/tabs/ReadersTab.svelte";
+  import BackupTab from "@/components/settings/tabs/BackupTab.svelte";
   import DebugTab from "@/components/settings/tabs/DebugTab.svelte";
   import ConfirmModal from "@/components/common/ConfirmModal.svelte";
   import { notify } from "@/lib/utils/toast";
@@ -32,6 +33,10 @@
       : typeof (globalThis as any).chrome !== "undefined"
         ? (globalThis as any).chrome
         : undefined;
+
+  const TABS = ["queue", "dashboard", "api", "theme", "video", "overlay", "stremio", "readers", "backup", "debug"];
+  /** A tab saved by another version, or a bad message, falls back to the queue. */
+  const knownTab = (tab: unknown) => (typeof tab === "string" && TABS.includes(tab) ? tab : "queue");
 
   let activeTab = $state("queue");
   let queueCount = $state(0);
@@ -101,7 +106,8 @@
     return window.confirm(msg);
   }
 
-  async function handleTabChange(tab: string) {
+  async function handleTabChange(requested: string) {
+    const tab = knownTab(requested);
     if (tab === activeTab || tabChangeInFlight) return;
 
     if (activeTab === "theme" && themeTab?.hasUnsavedThemeChanges?.()) {
@@ -139,16 +145,20 @@
 
   onMount(() => {
     const loadSavedTab = async () => {
+      /* A link such as `settings.html?tab=readers` wins over the last tab used. */
+      const linked = new URLSearchParams(window.location.search).get("tab");
       const savedTab = (await storage.getItem(
         ACTIVE_SETTINGS_TAB_KEY,
       )) as string;
-      if (savedTab) {
-        activeTab = savedTab;
+      if (linked) {
+        activeTab = knownTab(linked);
+      } else if (savedTab) {
+        activeTab = knownTab(savedTab);
         await storage.setItem(ACTIVE_SETTINGS_TAB_KEY, null);
       } else {
         const localSaved = localStorage.getItem(ACTIVE_SETTINGS_TAB_KEY);
         if (localSaved) {
-          activeTab = localSaved;
+          activeTab = knownTab(localSaved);
         }
       }
     };
@@ -163,6 +173,7 @@
       ]);
 
       debugMode = cfg.debugMode ?? false;
+      if (!debugMode && activeTab === "debug") activeTab = "queue";
       username = cfg.username ?? "";
       queueCount = (video?.length || 0) + (reading?.length || 0) + (stremio?.length || 0);
 
@@ -218,6 +229,7 @@
         const nextFont = val?.font ?? "sans";
         const useStaticInPageLogo = val?.useStaticInPageLogo === true;
         username = val?.username ?? "";
+        debugMode = val?.debugMode ?? false;
 
         if (isCustomThemeId(nextTheme)) {
           const themeId = nextTheme
@@ -300,13 +312,15 @@
         onConfirm={handleConfirm}
       />
     {:else if activeTab === "video"}
-      <VideoTab onStatus={showStatus} />
+      <VideoTab onStatus={showStatus} onConfirm={handleConfirm} />
     {:else if activeTab === "overlay"}
-      <OverlayTab onStatus={showStatus} />
+      <OverlayTab onStatus={showStatus} onConfirm={handleConfirm} />
     {:else if activeTab === "stremio"}
       <StremioTab onStatus={showStatus} />
     {:else if activeTab === "readers"}
-      <ReadersTab onStatus={showStatus} />
+      <ReadersTab onStatus={showStatus} onConfirm={handleConfirm} />
+    {:else if activeTab === "backup"}
+      <BackupTab onStatus={showStatus} onConfirm={handleConfirm} />
     {:else if activeTab === "debug"}
       <DebugTab onStatus={showStatus} onConfirm={handleConfirm} />
     {/if}

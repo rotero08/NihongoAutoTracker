@@ -50,8 +50,9 @@ async function run() {
     }
     const amoData = await amoRes.json();
 
-    // 2. Fetch recent releases (including drafts) from GitHub
-    const gitHubReleases = await fetchGitHub(`https://api.github.com/repos/${REPO}/releases?per_page=20`);
+    // 2. Fetch recent releases (including drafts) from GitHub. All of them that could
+    // match: a release missed here would get a second draft on every run.
+    const gitHubReleases = await fetchGitHub(`https://api.github.com/repos/${REPO}/releases?per_page=100`);
 
     for (const amoVersionEntry of amoData.results) {
         const versionNum = amoVersionEntry.version; // e.g., "4.0.2"

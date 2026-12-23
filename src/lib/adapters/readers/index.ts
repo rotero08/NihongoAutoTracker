@@ -1,28 +1,37 @@
-import type { ReaderAdapter } from '@/lib/types';
+/**
+ * ── Reader Adapters ──────────────────────────────────────────────────────────
+ *
+ * Page details of the ttu family (ッツ, Yatsu, YomiYasu). Which reader runs on
+ * a page is decided by the registry in lib/reading/readers, by exact host.
+ */
+
+import type { ReaderId } from '@/lib/reading/types';
 import { ttuAdapter } from './ttu';
+import type { TtuReader } from './types';
 import { yatsuAdapter } from './yatsu';
 import { yomiyasuAdapter } from './yomiyasu';
 
-/** Central list of supported reading platform adapters */
-export const READER_ADAPTERS: ReaderAdapter[] = [
-    ttuAdapter,
-    yatsuAdapter,
-    yomiyasuAdapter
-];
+export type { TtuReader, TtuReaderId } from './types';
+
+export const READER_ADAPTERS: TtuReader[] = [ttuAdapter, yatsuAdapter, yomiyasuAdapter];
+
+export const readerAdapter = (id: ReaderId | null | undefined): TtuReader | null =>
+  READER_ADAPTERS.find((a) => a.id === id) ?? null;
+
+let resolved: TtuReader | null | undefined;
 
 /**
- * Detects and returns the active reader adapter for the current hostname.
+ * The text tracker knows the configuration, so it says which reader runs here:
+ * also on the user's own hosts. `undefined` goes back to the built-in hosts.
  */
-export function getActiveReaderAdapter(): ReaderAdapter | null {
-    const currentHostname = window.location.hostname;
-    const adapter = READER_ADAPTERS.find(adapter => currentHostname.includes(adapter.hostname)) || null;
+export function setActiveReader(id: ReaderId | null | undefined): void {
+  resolved = id === undefined ? undefined : readerAdapter(id);
+}
 
-    // For YomiYasu Reader, the adapter should only activate inside the nested iframe,
-    // never in the top-level parent frame that merely embeds it.
-    if (adapter && adapter.hostname === 'manga.manabe.es') {
-        if (typeof window !== 'undefined' && window.self === window.top) {
-            return null;
-        }
-    }
-    return adapter;
+/** The reader running in this frame. */
+export function getActiveReaderAdapter(): TtuReader | null {
+  if (resolved !== undefined) return resolved;
+  if (typeof window === 'undefined') return null;
+  const host = window.location.hostname;
+  return (host && READER_ADAPTERS.find((a) => a.hostname === host)) || null;
 }

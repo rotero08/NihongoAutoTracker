@@ -2,7 +2,14 @@
 <script lang="ts">
     import { onMount } from "svelte";
     import CustomSelect from "@/components/common/CustomSelect.svelte";
-    import { THEMES, lightenHexColor, DEFAULT_CUSTOM_COLORS } from "@/lib/ui/themes";
+    import {
+        THEMES,
+        lightenHexColor,
+        parseThemeCode,
+        DEFAULT_CUSTOM_COLORS,
+        THEME_NAME_MAX,
+    } from "@/lib/ui/themes";
+    import { isSafeCssColor } from "@/lib/utils/color";
 
     interface Props {
         themeId: string;
@@ -36,6 +43,8 @@
 
     let importInputOpen = $state(false);
     let importCode = $state("");
+    let importError = $state("");
+    let importNotice = $state("");
     let exportStatus = $state("Share");
 
     async function handleExport() {
@@ -62,45 +71,25 @@
 
     function handleImport() {
         if (!importCode.trim()) return;
+        importError = "";
         try {
-            const decoded = JSON.parse(
-                decodeURIComponent(escape(atob(importCode.trim()))),
-            );
-            if (decoded && decoded.c) {
-                themeColors = {
-                    background:
-                        decoded.c.background ||
-                        DEFAULT_CUSTOM_COLORS.background,
-                    surface: decoded.c.surface || DEFAULT_CUSTOM_COLORS.surface,
-                    surfaceAlt:
-                        decoded.c.surfaceAlt ||
-                        decoded.c.surface ||
-                        DEFAULT_CUSTOM_COLORS.surfaceAlt,
-                    border: decoded.c.border || DEFAULT_CUSTOM_COLORS.border,
-                    borderHover:
-                        decoded.c.borderHover ||
-                        decoded.c.border ||
-                        DEFAULT_CUSTOM_COLORS.borderHover,
-                    text: decoded.c.text || DEFAULT_CUSTOM_COLORS.text,
-                    textMuted:
-                        decoded.c.textMuted || DEFAULT_CUSTOM_COLORS.textMuted,
-                    accent: decoded.c.accent || DEFAULT_CUSTOM_COLORS.accent,
-                    accentHover:
-                        decoded.c.accentHover ||
-                        decoded.c.accent ||
-                        DEFAULT_CUSTOM_COLORS.accentHover,
-                    success: decoded.c.success || DEFAULT_CUSTOM_COLORS.success,
-                };
-                if (decoded.n) {
-                    themeName = decoded.n;
-                }
-                importCode = "";
-                importInputOpen = false;
+            const imported = parseThemeCode(importCode);
+            themeColors = imported.colors;
+            if (imported.name) {
+                themeName = imported.name;
             }
+            importCode = "";
+            importInputOpen = false;
+            importNotice = imported.rejected
+                ? `${imported.rejected} value(s) in the code were not colours and got the default.`
+                : "";
         } catch {
-            alert("Invalid theme share code.");
+            importError = "That is not a theme share code.";
         }
     }
+
+    const swatch = (key: string) =>
+        isSafeCssColor(themeColors?.[key]) ? themeColors[key] : DEFAULT_CUSTOM_COLORS[key];
 
     function handlePresetChange(val: string) {
         if (!val) return;
@@ -274,7 +263,7 @@
             <input
                 type="text"
                 class="input"
-                maxlength="16"
+                maxlength={THEME_NAME_MAX}
                 style="width: 100%; padding: 4px 6px; font-size: 11px; border: 1px solid {triedSavingEmptyName &&
                 !themeName.trim()
                     ? 'var(--color-error, #ff4444)'
@@ -306,7 +295,7 @@
                 use:autofocus
                 type="text"
                 class="input"
-                maxlength="16"
+                maxlength={THEME_NAME_MAX}
                 style="width: 100%; padding: 6px 8px; font-size: 12px; border: 1px solid {triedSavingEmptyName &&
                 !themeName.trim()
                     ? 'var(--color-error, #ff4444)'
@@ -348,6 +337,9 @@
                     style="flex: 1; padding: 4px 6px; font-size: 11px;"
                     bind:value={importCode}
                     placeholder="Paste base64 theme code..."
+                    aria-label="Theme share code"
+                    aria-invalid={!!importError}
+                    oninput={() => (importError = "")}
                     onfocus={rememberEditStart}
                     onkeydown={(e) =>
                         handleTextEditKeydown(
@@ -368,12 +360,19 @@
                     onclick={() => {
                         importInputOpen = false;
                         importCode = "";
+                        importError = "";
                     }}
                 >
                     Cancel
                 </button>
             </div>
+            {#if importError}
+                <span role="alert" style="color: var(--color-error); font-size: 11px;">{importError}</span>
+            {/if}
         </div>
+    {/if}
+    {#if importNotice}
+        <span role="status" style="color: var(--color-text-muted); font-size: 11px;">{importNotice}</span>
     {/if}
 
     <div
@@ -401,16 +400,15 @@
                     <div
                         style={compact
                             ? "width: 14px; height: 14px; border-radius: 3px; border: 1px solid var(--color-border); background: " +
-                              (themeColors?.[field.key] ||
-                                  DEFAULT_CUSTOM_COLORS[field.key]) +
+                              swatch(field.key) +
                               "; position: relative; flex-shrink: 0; cursor: pointer;"
                             : "width: 16px; height: 16px; border-radius: 3px; border: 1px solid var(--color-border); background: " +
-                              (themeColors?.[field.key] ||
-                                  DEFAULT_CUSTOM_COLORS[field.key]) +
+                              swatch(field.key) +
                               "; cursor: pointer; position: relative;"}
                     >
                         <input
                             type="color"
+                            aria-label="{field.label} picker"
                             bind:value={themeColors[field.key]}
                             style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; padding: 0; border: none;"
                             oninput={() => handleColorChange(field.key)}
@@ -419,6 +417,7 @@
                     <input
                         type="text"
                         class="input"
+                        aria-label={field.label}
                         style={compact
                             ? "width: 70px; padding: 2px 4px; font-family: var(--font-mono); font-size: 10px; text-transform: uppercase; text-align: center;"
                             : "width: 76px; padding: 4px 6px; font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; text-align: center;"}

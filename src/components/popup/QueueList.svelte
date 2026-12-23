@@ -16,8 +16,11 @@
     hasApiKey: boolean;
     onOpenApiSettings: () => void;
     onStatusMessage: (msg: string, err?: boolean) => void;
-    onConfirm: (title: string, msg: string) => Promise<boolean>;
+    onConfirm: (title: string, msg: string, warnKey?: string) => Promise<boolean>;
     onRefresh: () => void;
+    onUndoable: (token: string | undefined, label: string) => void;
+    /** "Send all" is running. */
+    locked?: boolean;
   }
 
   let {
@@ -31,6 +34,8 @@
     onStatusMessage,
     onConfirm,
     onRefresh,
+    onUndoable,
+    locked = false,
   }: Props = $props();
 
   /** Filtered items based on the active tab filter */
@@ -62,13 +67,13 @@
 {:else}
   <div class="queue-list">
     {#each filteredReading as item (item.id)}
-      <QueueItem {item} type="reading" {onStatusMessage} {onConfirm} {onRefresh} />
+      <QueueItem {item} type="reading" {onStatusMessage} {onConfirm} {onRefresh} {onUndoable} {locked} />
     {/each}
     {#each filteredVideo as item (item.id)}
-      <QueueItem {item} type="video" {onStatusMessage} {onConfirm} {onRefresh} />
+      <QueueItem {item} type="video" {onStatusMessage} {onConfirm} {onRefresh} {onUndoable} {locked} />
     {/each}
     {#each filteredStremio as item (item.id)}
-      <QueueItem {item} type="stremio" {onStatusMessage} {onConfirm} {onRefresh} />
+      <QueueItem {item} type="stremio" {onStatusMessage} {onConfirm} {onRefresh} {onUndoable} {locked} />
     {/each}
   </div>
 {/if}

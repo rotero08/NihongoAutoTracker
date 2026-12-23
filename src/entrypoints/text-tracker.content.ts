@@ -1,2048 +1,299 @@
 /**
  * ── Text Tracker Content Script ──────────────────────────────────────────────
- * Monitors page focus, scrolls, and manages the in-page reading overlay timer.
+ *
+ * Reading on web pages: the tracker button on ttu-family readers (ッツ, Yatsu,
+ * YomiYasu), a small timer on other Japanese pages. The other reader sites
+ * belong to the reader tracker. Nothing starts before the settings and the
+ * address decide what runs here.
  */
 
 import { browser } from 'wxt/browser';
 import { defineContentScript } from '#imports';
 import '@/assets/text-tracker.css';
-import TtuChronoDropdown from '@/components/reader/TtuChronoDropdown.svelte';
-import { getActiveReaderAdapter } from '@/lib/adapters/readers';
-import { JP_DOMAINS_DEFAULT } from '@/lib/constants';
-import { isJapanesePage as detectJapanesePage } from '@/lib/utils/japanese';
-import { configStorage } from '@/lib/storage/config';
-import { readingQueueStorage, updateReadingQueueAtomic } from '@/lib/storage/queues';
-import { ttuHistoryStorage, ttuLinkStorage } from '@/lib/storage/ttu';
-import type { QueuedReadingLog, ReadingMediaData } from '@/lib/types';
-import {
-  applyOverlayPosition,
-  getOverlayDismissed,
-  injectOverlayCustomOverrides,
-  injectThemeStyles,
-  isWebsiteOverlaySkipped,
-  updatePauseIconState,
-  disposeOverlay
-} from '@/lib/ui/reader-overlay';
-import { applyActiveTheme, clearThemeDetectionCache, getActiveThemeName, getReaderConfig } from '@/lib/ui/text-tracker-theme-manager';
+import { readerAdapter, setActiveReader, type TtuReaderId } from '@/lib/adapters/readers';
+import { findReaderInsertPoint } from '@/lib/adapters/readers/insert';
+import { isChapterLoading, ReaderPosition } from '@/lib/adapters/readers/position';
+import { isYatsuDrawerOpen } from '@/lib/adapters/readers/yatsu';
 import { DOMMutationStabilizer } from '@/lib/core/dom-mutation-stabilizer';
 import { OverlayController } from '@/lib/core/overlay-controller';
-import { clearExtractorCache, extractAdvancedCharCount, extractAllSectionTotals } from '@/lib/utils/reader-char-extractor';
-import { initTtuProgressDb, readTtuDbProgress, disposeTtuProgressDb } from '@/lib/utils/ttu-progress-db';
-import { initTtuLive, readTtuLiveExplored, disposeTtuLive } from '@/lib/utils/ttu-live';
+import { bg } from '@/lib/messaging/client';
+import { mountReaderDashboard, type ReaderDashboardHandle } from '@/lib/reading/mount-dashboard';
+import { findDescriptor, findReader, findReaderByUrl, readerEnabled } from '@/lib/reading/readers';
+import { TtuController, type CountSource, type TtuBook } from '@/lib/reading/ttu-controller';
+import { configStorage } from '@/lib/storage/config';
+import { readingQueueStorage } from '@/lib/storage/queues';
+import { ttuHistoryStorage, ttuLinkStorage } from '@/lib/storage/ttu';
+import { autoSaveEnabled, directSendEnabled, type TrackerConfig } from '@/lib/types';
+import { applyActiveTheme, clearThemeDetectionCache, getActiveThemeName } from '@/lib/ui/text-tracker-theme-manager';
+import { removeThemeStyles } from '@/lib/ui/reader-overlay';
+import { teardown } from '@/lib/utils/teardown';
 import { parseTitle } from '@/lib/utils/text-parsing';
-import { TimerEngine } from '@/lib/utils/timer';
 import { showToast } from '@/lib/utils/toast';
-import { mount, unmount } from 'svelte';
+import { disposeTtuLive, initTtuLive } from '@/lib/utils/ttu-live';
+import { disposeTtuProgressDb, initTtuProgressDb } from '@/lib/utils/ttu-progress-db';
 
-const isRelevantFrame = typeof window !== 'undefined' && typeof window.location !== 'undefined' && (
-  window.self === window.top ||
-  !!getActiveReaderAdapter()
-);
-
-// Cleanup registry — all event listener removals and history patch reversions land here.
-// Drained in ctx.onInvalidated() so no listener survives a content-script reload.
-const _allUnlisteners: (() => void)[] = [];
-function _on(target: EventTarget, event: string, fn: any, opts?: boolean | AddEventListenerOptions): void {
-  target.addEventListener(event, fn, opts);
-  const capture = typeof opts === 'boolean' ? opts : (opts?.capture ?? false);
-  _allUnlisteners.push(() => target.removeEventListener(event, fn, capture));
-}
-let _checkInterval: any = null;
-let _origPushState: (typeof window.history.pushState) | null = null;
-let _origReplaceState: (typeof window.history.replaceState) | null = null;
-
-let currentConfig: any = {};
-let isAnalyzingPage = false;
-let cachedIsJapanese: boolean | null = null;
-let progressObserver: MutationObserver | null = null;
-let scrollTimeout: any = null;
-let isChronoInitializing = false;
-let mountedChronoComponent: any = null;
-let _readingViewCache: boolean | null = null;
-let _readingViewCacheTime = 0;
-const READING_VIEW_CACHE_TTL = 500;
-let _wasReadingViewActive = false;
-let _insertPointCache: { el: Element; pos: InsertPosition } | null = null;
-let _mutationRafScheduled = false;
-let _mutationTimeout: any = null;
-let _instantThemeSyncScheduled = false;
-let _lastSectionCheckTime = 0;
-let _transitionGraceUntil = 0;
-let _lastRecalculateTime = 0;
-const RECALCULATE_THROTTLE_MS = 100;
-let hasSyncedThisSession = false;
-let _cachedAutoSave = true;
-let _lastStorageWriteTime = 0;
-const STORAGE_WRITE_THROTTLE_MS = 10000;
-let _lastThemeSyncTime = 0;
-const THEME_SYNC_THROTTLE_MS = 250;
-let _wasTimerRunningBeforeYatsuSidebar = false;
-let _isYatsuSidebarCurrentlyOpen = false;
-// Snapshot of isPaginated captured when the Yatsu sidebar opens. Used to
-// detect a paginated↔continuous mode switch that happens WHILE the sidebar is
-// open. During that window the timer is paused, so recalculateChars never
-// runs and the normal mode-change detector in checkAndProcessSectionTransition
-// is dead. Null means no sidebar is currently open or mode is unknown.
-let _yatsuModeWhenSidebarOpened: boolean | null = null;
-// When true, a pause was triggered automatically (settings / navigation / sidebar),
-// so the pause-time queue flush is suppressed — only user pauses commit.
-let _autoPauseInProgress = false;
-
-// Set when the timer goes paused -> running. On the next paginated recalc the
-// session is re-anchored to the current position while preserving the displayed
-// count, so any scrolling done while paused does not retroactively jump the
-// count on resume.
-let _needsRebase = false;
-
-// Monotonic reading-progress value from the last recalc, used to derive a
-// RELIABLE travel direction on image pages (where charData has no usable
-// section/position). Progress increases toward the end of the book regardless
-// of writing mode, so its delta is trustworthy where arrow keys are not.
-let _lastProgressVal: number | null = null;
-// Progress value captured at session start. If progress later returns to/below
-// this, the reader has scrolled back to (or before) where the session began, so
-// the read count must be free to fall to 0 instead of sticking on an image.
-let _sessionStartProgress: number | null = null;
-
-// [FIX:ttudb] ─ IndexedDB / live value is the PRIMARY source for the read count ─
-// Whenever ttu's own exploredCharCount can be read (live bridge or IndexedDB) it
-// drives the count (furigana-free and exact) and the geometric extractor is
-// SKIPPED entirely. The geometric path runs ONLY as a fallback when no value is
-// available. The DB path is deliberately LEAN: no skip-stop / jump guard and no
-// jiten-layout handling — that scaffolding exists only to clean up the geometric
-// estimate and is unnecessary against an authoritative value.
-let _dbIsSource = false;            // is the DB/live value currently driving the count?
-let _liveRecalcRaf = 0;            // coalesces live-update recalcs to one frame
-let _dbCarryChars: number | null = null; // value to carry into geometric fallback
-// Sticky for the whole reading session: true once the DB/live solution has driven
-// the count at all. While true, the geometric-only crutches (skip-stop notice,
-// jiten-layout "waiting" notice) are suppressed — ttu counts perfectly from the DB
-// without them, so we do too. Reset only at real session boundaries.
-let _dbEverActive = false;
-
-// Which source last drove the displayed count: surfaced via a data-* attribute on
-// the wrapper (always) and a console line (dev builds only) for debugging.
-let _countSource: 'live' | 'db' | 'fallback' | null = null;
-function setCountSource(src: 'live' | 'db' | 'fallback') {
-  if (_countSource === src) return;
-  _countSource = src;
-  const w = document.getElementById('nt-ttu-chrono-wrapper');
-  if (w) w.setAttribute('data-nt-count-source', src);
-  if (import.meta.env.DEV) console.log('[nt-tracker] count source →', src,
-    src === 'fallback' ? '(geometric fallback)' : '(IndexedDB solution)');
+/** What runs on this page. */
+interface Mode {
+  key: string;
+  /** The settings changed, or (`navigated`) the address did. */
+  changed(navigated: boolean): void;
+  /** The answer to GET_PAGE_READING, or null when someone else answers. */
+  pageReading(): { activeMs: number } | { tracked: true } | null;
+  consume(ms: number): void;
+  dispose(): void;
 }
 
-// Re-anchor the DB session. Called wherever the geometric session is reset, so the
-// DB delta restarts from the same place.
-function resetTtuDbSession() {
-  _dbIsSource = false;
-  stateRefs.ttuDbBaseExplored = null;
-}
+type Decision = { key: 'overlay' | 'generic' | 'none' } | { key: `ttu:${TtuReaderId}`; id: TtuReaderId };
 
-// Highly-performant module-level cached variables to bypass frequent deep DOM queries
-let _cachedYatsuSidebarOpen = false;
-let _lastYatsuSidebarCheckTime = 0;
-const YATSU_SIDEBAR_CHECK_TTL = 1000; // Scan the deep DOM at most once every 1000ms during idle reading
+const TICK_MS = 250;
+/** Chapter swaps briefly empty the page: only after this is the book closed. */
+const LEAVE_AFTER_MS = 400;
+const PAGE_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' ', 'PageUp', 'PageDown']);
 
-function invalidateYatsuSidebarCache() {
-  _lastYatsuSidebarCheckTime = 0;
-}
-
-// Shared Iframe cache variable resolving Cross-Origin DOM blocks securely
-let cachedActiveTabTitle = "";
-
-
-const overlayController = new OverlayController((cfg) => isJapanesePage(cfg));
-
-const setChronoButtonDisabled = (disabled: boolean, message?: string) => {
-  const btn = document.getElementById('nt-ttu-chrono-btn') as HTMLButtonElement;
-  const wrapper = document.getElementById('nt-ttu-chrono-wrapper');
-  if (btn) {
-    let tooltip = wrapper?.querySelector('.nt-chrono-tooltip') as HTMLElement;
-    if (disabled) {
-      btn.classList.add('nt-btn-suspended');
-      btn.style.setProperty('opacity', '0.6', 'important');
-      btn.style.setProperty('pointer-events', 'auto', 'important');
-      btn.style.setProperty('cursor', 'help', 'important');
-      if (!tooltip && wrapper) {
-        tooltip = document.createElement('div');
-        tooltip.className = 'nt-chrono-tooltip';
-        Object.assign(tooltip.style, {
-          position: 'absolute', bottom: '38px', left: '0', transform: 'translateY(5px)',
-          background: 'rgba(20, 20, 25, 0.95)', color: '#f5a623', padding: '6px 12px',
-          borderRadius: '4px', fontSize: '11px', whiteSpace: 'nowrap',
-          boxShadow: '0 4px 12px rgba(0,0,0,0.6)', border: '1px solid rgba(245, 166, 35, 0.3)',
-          zIndex: '10000', opacity: '0', pointerEvents: 'none',
-          transition: 'opacity 0.2s ease, transform 0.2s ease'
-        });
-        wrapper.appendChild(tooltip);
-      }
-      if (tooltip) tooltip.textContent = message || 'Waiting for Jiten to finish processing layout...';
-    } else {
-      btn.classList.remove('nt-btn-suspended');
-      btn.style.removeProperty('opacity');
-      btn.style.removeProperty('pointer-events');
-      btn.style.removeProperty('cursor');
-      btn.setAttribute('title', 'Click to open Tracker Menu or Double Click to toggle Tracker');
-      if (tooltip) tooltip.remove();
-    }
+function decide(config: TrackerConfig, isTop: boolean): Decision {
+  const reader = findReader(window.location, document, config, isTop);
+  if (reader && readerEnabled(reader, config)) {
+    if (reader.kind === 'generic') return { key: 'generic' };
+    const id = reader.id as TtuReaderId;
+    return { key: `ttu:${id}`, id };
   }
-};
+  // YomiYasu's own pages hold the book in a frame: no timer around it.
+  const yomiyasuShell = findReaderByUrl(window.location.href, config)?.id === 'yomiyasu'
+    && readerEnabled(findDescriptor('yomiyasu')!, config);
+  return { key: isTop && !yomiyasuShell ? 'overlay' : 'none' };
+}
 
-const updateDropdownOverlayState = (active: boolean, message?: string) => {
-  const dropdown = document.getElementById('nt-ttu-dropdown');
-  if (!dropdown) return;
-  const overlay = dropdown.querySelector('.nt-stabilize-overlay') as HTMLElement | null;
-  if (active) {
-    dropdown.style.setProperty('pointer-events', 'none', 'important');
-    if (!overlay) {
-      const newOverlay = document.createElement('div');
-      newOverlay.className = 'nt-stabilize-overlay';
-      Object.assign(newOverlay.style, {
-        position: 'absolute', top: '0', left: '0', right: '0', bottom: '0',
-        background: 'rgba(15, 15, 20, 0.75)', backdropFilter: 'blur(2.5px)',
-        webkitBackdropFilter: 'blur(2.5px)', color: '#aaa', display: 'flex',
-        alignItems: 'center', justifyContent: 'center', fontSize: '11px',
-        textAlign: 'center', padding: '16px', borderRadius: '8px', zIndex: '9999'
-      } as any);
-      dropdown.appendChild(newOverlay);
-      newOverlay.textContent = message || 'Waiting for Jiten to finish processing layout...';
-    } else {
-      overlay.textContent = message || 'Waiting for Jiten to finish processing layout...';
-    }
-  } else {
-    dropdown.style.removeProperty('pointer-events');
-    if (overlay) overlay.remove();
-  }
-};
+/** A book filed under an older title keeps its link. */
+async function moveLegacyLink(book: TtuBook): Promise<void> {
+  if (!book.legacyKeys?.length) return;
+  const [links, history] = await Promise.all([ttuLinkStorage.getValue(), ttuHistoryStorage.getValue()]);
+  if (links?.[book.key] || history?.[book.key]?.length) return;
+  const old = book.legacyKeys.map((key) => links?.[key]).find(Boolean);
+  if (old) await bg({ action: 'BOOK_LINK', bookKey: book.key, media: { mediaId: old.mediaId, mediaData: old.mediaData }, volume: old.volume });
+}
 
-const stabilizer = new DOMMutationStabilizer(
-  { get running() { return ttuState.running; } },
-  setChronoButtonDisabled,
-  updateDropdownOverlayState,
-  () => recalculateChars(),
-  (active) => {
-    // [FIX:ttudb] Never surface the jiten-layout notice while the DB/live solution
-    // is active — the count doesn't depend on jiten finishing its layout.
-    const effectiveActive = active && !_dbEverActive;
-    const wrapper = document.getElementById('nt-ttu-chrono-wrapper');
-    if (wrapper) {
-      wrapper.dispatchEvent(new CustomEvent('nt-jiten-status', { detail: { parsing: effectiveActive } }));
-    }
-    const btn = document.getElementById('nt-ttu-chrono-btn') as HTMLElement;
-    if (btn && wrapper) {
-      let tooltip = wrapper.querySelector('.nt-chrono-tooltip') as HTMLElement;
-      if (effectiveActive) {
-        btn.classList.add('nt-btn-suspended-running');
-        btn.style.setProperty('cursor', 'help', 'important');
-        if (!tooltip) {
-          tooltip = document.createElement('div');
-          tooltip.className = 'nt-chrono-tooltip';
-          Object.assign(tooltip.style, {
-            position: 'absolute', bottom: '38px', left: '0', transform: 'translateY(5px)',
-            background: 'rgba(20, 20, 25, 0.95)', color: '#f5a623', padding: '6px 12px',
-            borderRadius: '4px', fontSize: '11px', whiteSpace: 'nowrap',
-            boxShadow: '0 4px 12px rgba(0,0,0,0.6)', border: '1px solid rgba(245, 166, 35, 0.3)',
-            zIndex: '10000', opacity: '0', pointerEvents: 'none',
-            transition: 'opacity 0.2s ease, transform 0.2s ease'
-          });
-          wrapper.appendChild(tooltip);
-        }
-        tooltip.textContent = 'Waiting for Jiten to finish processing layout... Double-click to pause.';
-      } else {
-        btn.classList.remove('nt-btn-suspended-running');
-        btn.style.removeProperty('cursor');
-        if (tooltip) tooltip.remove();
+function runReader(id: TtuReaderId, config: () => TrackerConfig): Mode {
+  const adapter = readerAdapter(id)!;
+  setActiveReader(id);
+
+  const disposers: Array<() => void> = [];
+  const listen = (target: EventTarget, type: string, fn: (e: Event) => void) => {
+    const options = { capture: true, passive: true };
+    target.addEventListener(type, fn, options);
+    disposers.push(() => target.removeEventListener(type, fn, options));
+  };
+
+  const pageTitle = () => {
+    // YomiYasu's frame has no title of its own.
+    if (id === 'yomiyasu') {
+      try {
+        if (window.top?.document.title) return window.top.document.title;
+      } catch {
+        /* Another origin. */
       }
     }
-  }
-);
+    return document.title;
+  };
 
-async function isJapanesePage(cfg: any): Promise<boolean> {
-  if (cachedIsJapanese !== null) return cachedIsJapanese;
-  const result = await detectJapanesePage(cfg, JP_DOMAINS_DEFAULT);
-  cachedIsJapanese = result;
-  return result;
-}
+  const openBook = (): TtuBook | null => {
+    const raw = pageTitle();
+    const key = adapter.getTitle(raw);
+    if (adapter.isPlaceholderTitle(key)) return null;
+    const parsed = parseTitle(key, config().titleRegexes);
+    return {
+      key,
+      title: parsed.query || key,
+      volume: parsed.volume ?? 1,
+      urlId: new URLSearchParams(window.location.search).get('id'),
+      legacyKeys: adapter.legacyTitles?.(raw),
+    };
+  };
 
-interface StateRefs {
-  globalSessionStartChar: number;
-  globalManualCharOffset: number;
-  globalLastTick: number;
-  lastSectionIndex: number;
-  lastSectionTotal: number;
-  visitedSections: Map<number, number>;
-  visitedSectionTotals: Map<number, number>;
-  // ── Paginated-mode redesign fields ──
-  // Baseline `current` subtracted inside the active section. Real session start
-  // point (fixes reset-on-reload: paginated no longer counts from chapter start).
-  sectionStartChar: number;
-  // Last stable measured char value. Used to FREEZE on image/deferred pages
-  // (total === 0) instead of collapsing to zero or polluting offsets.
-  lastGoodChars: number;
-  // Session anchor for the position-based model. Position is recomputed live from
-  // section totals each tick (not accumulated), so backtrack shrinks it correctly.
-  sessionStartSection: number;
-  sessionStartCurrent: number;
-  // Every section index actually processed this session (real OR image). Used to
-  // tell a genuine never-rendered skip from a normal step past known image pages.
-  seenSections: Set<number>;
-  // Travel direction (1 = forward, -1 = backward) inferred from section/current
-  // movement. Decides whether an image page completes the prior section or sits
-  // before it.
-  lastDir: number;
-  prevSec: number;
-  prevCur: number;
-  // Checkpoint added on a skip-stop: the frozen count at the moment of the skip.
-  // Keeps the count continuous on resume instead of recomputing an absolute
-  // position that would include the skipped jump.
-  baseChars: number;
-  // [FIX:yatsu] Section indices observed as a SETTLED image page (total 0, layout
-  // not deferred, image present). A text total must never be recorded under such
-  // an index: some readers (Yatsu) briefly mislabel an adjacent text section with
-  // the image's index during a page flip, and recording that phantom permanently
-  // inflated the whole-book position (the over-count).
-  imageSections: Set<number>;
-  // [FIX:ttudb] exploredCharCount captured at the current session anchor. DB-mode
-  // session chars = baseChars + max(0, exploredNow - ttuDbBaseExplored). null when
-  // not yet anchored (set on entering DB mode / after each reset|checkpoint).
-  ttuDbBaseExplored: number | null;
-}
+  const position = new ReaderPosition();
+  const stabilizer = new DOMMutationStabilizer();
+  stabilizer.watch(document.body);
+  let dashboard: ReaderDashboardHandle | null = null;
+  let source: CountSource | null = null;
 
-const stateRefs: StateRefs = {
-  globalSessionStartChar: -1,
-  globalManualCharOffset: 0,
-  globalLastTick: Date.now(),
-  lastSectionIndex: -1,
-  lastSectionTotal: 0,
-  visitedSections: new Map<number, number>(),
-  visitedSectionTotals: new Map<number, number>(),
-  sectionStartChar: 0,
-  lastGoodChars: 0,
-  sessionStartSection: -1,
-  sessionStartCurrent: 0,
-  seenSections: new Set<number>(),
-  lastDir: 1,
-  prevSec: -1,
-  prevCur: 0,
-  baseChars: 0,
-  imageSections: new Set<number>(), // [FIX:yatsu]
-  ttuDbBaseExplored: null // [FIX:ttudb]
-};
+  const controller = new TtuController({
+    readerId: id,
+    readerName: adapter.name,
+    sample: (counting) => (adapter.isReadingViewActive(document) ? position.sample(counting) : null),
+    book: openBook,
+    autoSave: () => autoSaveEnabled(config()),
+    directSend: () => directSendEnabled(config()),
+    idleAfterMs: () => (config().readingIdlePauseMinutes ?? 5) * 60_000,
+    estimateBusy: () => stabilizer.busy,
+    onSource: (next) => {
+      source = next;
+      dashboard?.host.setAttribute('data-nt-count-source', next);
+    },
+    onBook: (book, switched) => {
+      if (switched) position.reset();
+      void moveLegacyLink(book);
+    },
+  });
 
-const ttuState = new Proxy({
-  id: crypto.randomUUID(),
-  running: false,
-  timeMs: 0,
-  chars: 0,
-}, {
-  set(target, prop, value) {
-    if (prop === 'running') {
-      const wasRunning = target.running;
-      const isRunning = !!value;
-      target.running = isRunning;
-      if (!wasRunning && isRunning) {
-        // Resuming (or first start): re-anchor on the next recalc so the count
-        // continues from its current value at the current position.
-        _needsRebase = true;
-      }
-      if (wasRunning && !isRunning) {
-        stabilizer.handleTimerPaused();
-        if (!_autoPauseInProgress && getReaderConfig(currentConfig).autoSave !== false) {
-          liveSyncQueue(true);
-        }
-      }
-      const wrapper = document.getElementById('nt-ttu-chrono-wrapper');
-      if (wrapper) {
-        wrapper.dispatchEvent(new CustomEvent('nt-linker-refresh'));
-      }
-      return true;
-    }
-    if (prop === 'timeMs') {
-      const numVal = Number(value) || 0;
-      if (numVal < target.timeMs || numVal === 0) {
-        stateRefs.globalLastTick = Date.now();
-      }
-      target.timeMs = numVal;
-      return true;
-    }
-    if (prop === 'chars') {
-      target.chars = Number(value) || 0;
-      const wrapper = document.getElementById('nt-ttu-chrono-wrapper');
-      if (wrapper) {
-        wrapper.dispatchEvent(new CustomEvent('nt-linker-refresh'));
-      }
-      return true;
-    }
-    (target as any)[prop] = value;
-    return true;
-  }
-});
-
-let isSyncing = false;
-
-
-// Query the background frame title cache asynchronously to resolve Cross-Origin DOM blocks securely
-function updateCachedActiveTabTitle() {
-  if (window.self !== window.top) {
-    browser.runtime.sendMessage({ action: "GET_ACTIVE_TAB_TITLE" })
-      .then((response) => {
-        if (response?.title) {
-          cachedActiveTabTitle = response.title;
-        }
-      })
-      .catch(() => {
-        // Title request failed (cross-origin / no parent); fall back silently.
-      });
-  }
-}
-
-function getTTUTitle() {
-  let title = document.title;
-  try {
-    if (window.self !== window.top) {
-      if (cachedActiveTabTitle) {
-        title = cachedActiveTabTitle;
-      } else if (window.top) {
-        title = window.top.document.title || title;
-      }
-    }
-  } catch (e) {
-    if (cachedActiveTabTitle) title = cachedActiveTabTitle;
-  }
-
-  const adapter = getActiveReaderAdapter();
-  if (adapter) {
-    return adapter.getTitle(title);
-  }
-  return title.trim() || document.title;
-}
-
-function parseTitleWithConfig(docTitle: string) {
-  return parseTitle(docTitle, currentConfig.titleRegexes);
-}
-
-let lastLoggedPaginatedMode: boolean | null = null;
-
-function getReaderName() {
-  const adapter = getActiveReaderAdapter();
-  return adapter ? adapter.name : 'Reader';
-}
-
-function isReadingViewActive(): boolean {
-  const now = Date.now();
-  if (_readingViewCache !== null && (now - _readingViewCacheTime) < READING_VIEW_CACHE_TTL) {
-    return _readingViewCache;
-  }
-  const path = window.location.pathname;
-
-  const adapter = getActiveReaderAdapter();
-  if (!adapter) {
-    if (path.includes('/settings') || path === '/' || path === '') {
-      _readingViewCache = false;
-      _readingViewCacheTime = now;
-      return false;
-    }
-  } else {
-    if (path.includes('/settings')) {
-      _readingViewCache = false;
-      _readingViewCacheTime = now;
-      return false;
-    }
-  }
-
-  let hasContainer = false;
-  if (adapter) {
-    hasContainer = adapter.isReadingViewActive(document);
-  } else {
-    const container = document.querySelector(
-      '.book-content-container, .book-content, [data-ref="container"], .reader-container, #reader-container, .reader-wrapper, .writing-container, #writing-container'
-    );
-    hasContainer = !!container;
-  }
-
-  _readingViewCache = hasContainer;
-  _readingViewCacheTime = now;
-  return hasContainer;
-}
-
-function invalidateReadingViewCache() {
-  _readingViewCache = null;
-  _insertPointCache = null;
-  clearExtractorCache();
-  clearThemeDetectionCache(); // Ensure theme detection re-evaluates fresh on navigation/layout transitions
-}
-
-function safelySetAdapterName(adapter: any, name: string | null) {
-  if (!adapter) return;
-  try {
-    Object.defineProperty(adapter, 'name', {
-      value: name,
-      writable: true,
-      configurable: true
+  // ── Position events: ttu's own count, and anything that may move the page ──
+  initTtuProgressDb(() => controller.book().key);
+  let frame = 0;
+  initTtuLive(() => {
+    frame ||= requestAnimationFrame(() => {
+      frame = 0;
+      controller.update();
     });
-  } catch (e) {
-    try {
-      adapter.name = name;
-    } catch {
-      /* Frozen adapter object: the name is only a display label, tracking is unaffected. */
-    }
-  }
-}
+  });
+  let settle: ReturnType<typeof setTimeout> | undefined;
+  const updateSoon = (delay: number) => {
+    clearTimeout(settle);
+    settle = setTimeout(() => controller.update(), delay);
+  };
+  listen(window, 'scroll', () => updateSoon(150));
+  listen(window, 'resize', () => updateSoon(150));
+  listen(window, 'click', () => updateSoon(40));
+  listen(window, 'keyup', (e) => {
+    if (PAGE_KEYS.has((e as KeyboardEvent).key)) updateSoon(40);
+  });
 
-function getActiveThemeConfig(cfg: any) {
-  const activeThemeCfg = { ...cfg, syncPopupWithReaderTheme: true };
-  const adapter = getActiveReaderAdapter();
-  if (adapter) {
-    const name = adapter.name || '';
-    if (name.includes('Yatsu')) {
-      activeThemeCfg.ttuThemeOverride = cfg.yatsuThemeOverride;
-      activeThemeCfg.ttuThemeOverrideId = cfg.yatsuThemeOverrideId;
-      activeThemeCfg.ttuCustomColors = cfg.yatsuCustomColors;
-    } else if (name.includes('YomiYasu')) {
-      activeThemeCfg.ttuThemeOverride = cfg.yomiyasuThemeOverride;
-      activeThemeCfg.ttuThemeOverrideId = cfg.yomiyasuThemeOverrideId;
-      activeThemeCfg.ttuCustomColors = cfg.yomiyasuCustomColors;
-    }
-  }
-  return activeThemeCfg;
-}
-
-async function liveSyncQueue(force = false) {
-  // Only ever commit a session to the queue once it has reached 1 minute. Shorter
-  // sessions are not logged at all.
-  if (isSyncing || ttuState.timeMs < 60000) return;
-  const now = Date.now();
-  if (!force && (now - _lastStorageWriteTime < STORAGE_WRITE_THROTTLE_MS)) return;
-  _lastStorageWriteTime = now;
-  isSyncing = true;
-
-  try {
-    const rawTitle = getTTUTitle();
-    const { query: parsedTitle, volume: parsedVolume } = parseTitleWithConfig(rawTitle);
-    const dateStr = new Date().toISOString();
-    const secs = Math.round(ttuState.timeMs / 1000);
-
-    const linkMap = await ttuLinkStorage.getValue() || {};
-    const linkedMedia = linkMap[rawTitle];
-    const targetVolume = linkedMedia ? Math.max(1, Number(linkedMedia.volume || 1)) : Math.max(1, Number(parsedVolume || 1));
-
-    await updateReadingQueueAtomic(async (queue) => {
-      let existing = queue.find(q => {
-        if (q.originalTitle === rawTitle) return true;
-        const qParsed = parseTitleWithConfig(q.originalTitle || q.contentTitleNative || '');
-        return qParsed.query === parsedTitle && (qParsed.volume || 1) === targetVolume;
-      });
-
-      if (!existing) {
-        existing = {
-          id: crypto.randomUUID(), type: 'reading',
-          contentTitleNative: parsedTitle, contentTitleEnglish: '',
-          originalTitle: rawTitle, description: parsedTitle,
-          chars: ttuState.chars, time: secs, volume: targetVolume,
-          date: dateStr, private: false, tags: [],
-          sessions: [{ id: ttuState.id, secs: secs, chars: ttuState.chars, date: dateStr }],
-          readerName: getReaderName()
-        };
-        queue.push(existing);
-      } else {
-        existing.originalTitle = existing.originalTitle || rawTitle;
-        existing.readerName = getReaderName();
-        if (!existing.mediaId || existing.mediaId === 'web-reading') {
-          existing.contentTitleNative = existing.contentTitleNative || parsedTitle;
-          if (targetVolume !== undefined && !existing.volume) {
-            existing.volume = targetVolume;
-          }
-        }
-        existing.sessions = existing.sessions || [];
-        const sIdx = existing.sessions.findIndex((s: any) => s.id === ttuState.id);
-        if (sIdx >= 0) {
-          existing.sessions[sIdx].secs = secs;
-          existing.sessions[sIdx].chars = ttuState.chars;
-          existing.sessions[sIdx].date = dateStr;
-        } else {
-          existing.sessions.push({ id: ttuState.id, secs: secs, chars: ttuState.chars, date: dateStr });
-        }
-        existing.chars = existing.sessions.reduce((acc: any, s: any) => acc + s.chars, 0);
-        existing.time = existing.sessions.reduce((acc: any, s: any) => acc + s.secs, 0);
-      }
-
-      if (linkedMedia && linkedMedia.mediaId !== 'web-reading') {
-        existing.mediaId = String(linkedMedia.mediaId);
-        existing.mediaData = linkedMedia.mediaData;
-        existing.volume = linkedMedia.volume;
-        existing.contentTitleNative = linkedMedia.mediaData.contentTitleNative || existing.contentTitleNative;
-        existing.contentTitleEnglish = linkedMedia.mediaData.contentTitleEnglish || existing.contentTitleEnglish;
-        existing.description = linkedMedia.mediaData.contentTitleNative || existing.contentTitleNative;
-      }
-      return queue;
+  // ── Input keeps an idle timer running ──
+  let lastMove = 0;
+  for (const type of ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart']) {
+    listen(window, type, (e) => {
+      // Our button acts itself: resuming first would turn a double click on it into pause.
+      if (!e.isTrusted || (dashboard && e.composedPath().includes(dashboard.host))) return;
+      if (type === 'pointermove' && Date.now() - lastMove < 1000) return;
+      lastMove = Date.now();
+      controller.activity();
     });
-    hasSyncedThisSession = true;
-  } finally {
-    isSyncing = false;
   }
-}
-
-// Fully reset the live reading session back to a fresh, paused state. Used after a
-// session is committed locally (manual Save & Queue) AND after the session's queue
-// entry is sent from the popup/settings — both must restart the next session from
-// zero, exactly like a brand-new session.
-//
-// CRITICAL: all UI sync goes through the reactive `nt-linker-refresh` event. NEVER
-// write the timer/char text (#nt-ttu-val-time / #nt-ttu-val-chars) directly — those
-// nodes are owned by Svelte 5's runtime. Overwriting their textContent detaches the
-// text node Svelte tracks, so every later reactive update lands on an orphaned node
-// and the on-screen value freezes until the component remounts.
-function resetReadingSession() {
-  ttuState.id = crypto.randomUUID();
-  ttuState.timeMs = 0;
-  ttuState.chars = 0;
-
-  const currentCount = extractAdvancedCharCount(undefined, ttuState.running);
-  stateRefs.globalSessionStartChar = currentCount !== null ? currentCount.current : -1;
-  stateRefs.sectionStartChar = currentCount !== null ? currentCount.current : 0;
-  stateRefs.sessionStartSection = currentCount !== null ? (currentCount.sectionIndex ?? -1) : -1;
-  stateRefs.sessionStartCurrent = currentCount !== null ? currentCount.current : 0;
-  stateRefs.lastGoodChars = 0;
-  stateRefs.globalManualCharOffset = 0;
-  stateRefs.lastSectionIndex = -1;
-  stateRefs.lastSectionTotal = 0;
-  stateRefs.visitedSections.clear();
-  stateRefs.visitedSectionTotals.clear();
-  stateRefs.imageSections.clear(); // [FIX:yatsu]
-  stateRefs.seenSections.clear();
-  stateRefs.lastDir = 1;
-  _lastProgressVal = null;
-  _sessionStartProgress = null;
-  stateRefs.baseChars = 0;
-  resetTtuDbSession(); _dbCarryChars = null; _dbEverActive = false; // [FIX:ttudb]
-  stateRefs.prevSec = -1;
-  stateRefs.prevCur = 0;
-  stateRefs.globalLastTick = Date.now();
-  ttuState.running = false;
-  hasSyncedThisSession = false;
-
-  const wrapper = document.getElementById('nt-ttu-chrono-wrapper');
-  if (wrapper) wrapper.dispatchEvent(new CustomEvent('nt-linker-refresh'));
-}
-
-async function saveSessionAndQueue() {
-  if (ttuState.timeMs === 0 && ttuState.chars === 0) return;
-  const title = getTTUTitle();
-  const dateStr = new Date().toISOString();
-  const sessionLog = { id: ttuState.id, date: dateStr, timeMs: ttuState.timeMs, chars: ttuState.chars };
-
-  const history = await ttuHistoryStorage.getValue() || {};
-  if (!history[title]) history[title] = [];
-  history[title].push(sessionLog);
-  await ttuHistoryStorage.setValue(history);
-
-  await liveSyncQueue(true);
-
-  resetReadingSession();
-
-  showToast('Success', 'Session queued!');
-}
-
-function findTTUInsertPoint(): { el: Element; pos: InsertPosition } | null {
-  if (typeof document === 'undefined') return null;
-  if (_insertPointCache && _insertPointCache.el.isConnected) return _insertPointCache;
-
-  const footer = document.getElementById('ttu-page-footer');
-  if (footer) {
-    const flexGroups = Array.from(footer.children).filter(el =>
-      el.classList.contains('flex') && !el.classList.contains('fixed') && !el.classList.contains('absolute') && el.id !== 'nt-ttu-chrono-wrapper');
-    if (flexGroups.length > 0) { _insertPointCache = { el: flexGroups[flexGroups.length - 1], pos: 'beforeend' }; return _insertPointCache; }
-    _insertPointCache = { el: footer, pos: 'afterbegin' };
-    return _insertPointCache;
-  }
-
-  // [FIX:yomiyasu-overlay] Detect the active adapter before the progressDiv
-  // path so we can choose a different insert position for Yomiyasu.
-  // On Yomiyasu the progress bar (div[title="Click to copy Progress"]) lives
-  // inside a fixed bottom bar (div.writing-horizontal-tb.fixed.bottom-0.left-0).
-  // Mounting INSIDE that container hides our wrapper whenever the user toggles
-  // the bar. Instead we insert it immediately AFTER the container (afterend),
-  // making it a DOM sibling — siblings are not hidden by a display:none on the
-  // adjacent element. The nt-yomiyasu-floating CSS (position:fixed) keeps the
-  // icon pinned at the same visual bottom-left spot.
-  const _adapterForInsert = getActiveReaderAdapter();
-  const isYomiyasuInsert = _adapterForInsert?.hostname === 'manga.manabe.es';
-  const progressDiv = document.querySelector('div[title="Click to copy Progress"]');
-  if (progressDiv && progressDiv.parentElement) {
-    const container = progressDiv.parentElement;
-    if (isYomiyasuInsert) {
-      // Sibling mount: insert after the entire fixed bar, not inside it.
-      _insertPointCache = { el: container, pos: 'afterend' };
-      return _insertPointCache;
-    }
-    const leftGroup = Array.from(container.children).find(el => el.classList.contains('flex') && el.classList.contains('h-full') && el.id !== 'nt-ttu-chrono-wrapper');
-    if (leftGroup) { _insertPointCache = { el: leftGroup, pos: 'beforeend' }; return _insertPointCache; }
-    _insertPointCache = { el: container, pos: 'afterbegin' };
-    return _insertPointCache;
-  }
-
-  const adapter = getActiveReaderAdapter();
-  if (adapter) {
-    const pt = adapter.findInsertPoint();
-    if (pt) { _insertPointCache = pt; return _insertPointCache; }
-  }
-  _insertPointCache = null;
-  return null;
-}
-
-/**
- * Atomic processing of layout transitions to prevent data corruption during rapid navigation.
- */
-function checkAndProcessSectionTransition(charData: any): boolean {
-  const { total, sectionIndex, isPaginated, isLayoutDeferred } = charData;
-  const activeSection = sectionIndex !== null ? sectionIndex : -1;
-
-  // Mark this section as seen (real OR image). A section the user passed through
-  // is "accounted for"; only a section that was never processed at all counts as
-  // a genuine never-rendered skip.
-  if (isPaginated && activeSection !== -1) stateRefs.seenSections.add(activeSection);
-
-  // [FIX:yatsu] Remember indices that are SETTLED image pages (no text, layout not
-  // deferred). Guard `!visitedSectionTotals.has` so a reader that genuinely reuses
-  // a text section's index for images (Yomiyasu) is not wrongly blocked from
-  // recording that section's real text.
-  if (isPaginated && activeSection !== -1 && total === 0 && !isLayoutDeferred &&
-    !stateRefs.visitedSectionTotals.has(activeSection)) {
-    stateRefs.imageSections.add(activeSection);
-  }
-
-  // Skip transition checks during active loading or layout-deferred states
-  if (isLayoutDeferred) {
-    return false;
-  }
-
-
-  if (lastLoggedPaginatedMode !== null && lastLoggedPaginatedMode !== isPaginated) {
-    stateRefs.globalSessionStartChar = -1;
-    stateRefs.sectionStartChar = 0;
-    stateRefs.lastGoodChars = 0;
-    stateRefs.sessionStartSection = -1;
-    stateRefs.sessionStartCurrent = 0;
-    stateRefs.globalManualCharOffset = 0;
-    stateRefs.lastSectionIndex = -1;
-    stateRefs.lastSectionTotal = 0;
-    stateRefs.visitedSections.clear();
-    stateRefs.visitedSectionTotals.clear();
-    stateRefs.imageSections.clear(); // [FIX:yatsu]
-    stateRefs.seenSections.clear();
-    stateRefs.lastDir = 1;
-    _lastProgressVal = null;
-    _sessionStartProgress = null;
-    stateRefs.baseChars = 0;
-    resetTtuDbSession(); // [FIX:ttudb]
-    stateRefs.prevSec = -1;
-    stateRefs.prevCur = 0;
-    ttuState.chars = 0;
-    ttuState.timeMs = 0;
-    stateRefs.globalLastTick = Date.now();
-    lastLoggedPaginatedMode = isPaginated;
-    if (!isPaginated) _transitionGraceUntil = Date.now() + 400;
-    return true;
-  }
-
-  lastLoggedPaginatedMode = isPaginated;
-
-  // Record ONLY confirmed, fully-measured totals. Transient zeros from image
-  // pages / loading / deferred layout must never enter the map — that pollution
-  // was the source of the skyrocket (Bug 3), the pre-image freeze (Bug 1), and
-  // the fast-scroll lock (Bug 2). Monotonic: a section total only grows.
-  const measured = total > 0 && !isLayoutDeferred;
-  if (isPaginated && activeSection !== -1 && measured) {
-    recordSectionTotal(activeSection, total); // [FIX:yatsu] was: visitedSectionTotals.set (unguarded)
-  }
-
-  if (stateRefs.lastSectionIndex === -1 && activeSection !== -1) {
-    initSessionRefs(charData.current, activeSection, total, isPaginated);
-  }
-
-  // IMAGE PAGE GUARD: image pages report total=0 with an unreliable section index
-  // (Yomiyasu reuses a stale key for content-less pages, e.g. always "2"). Do NOT
-  // treat them as transitions — keep lastSectionIndex pinned to the last real
-  // section so the freeze can complete it. Only after the session has a real
-  // anchor (lastSectionIndex !== -1).
-  if (isPaginated && !measured && stateRefs.lastSectionIndex !== -1 && activeSection !== stateRefs.lastSectionIndex) {
-    return false;
-  }
-
-  if (stateRefs.lastSectionIndex !== activeSection) {
-    stabilizer.resetJitenParseFlag();
-    if (activeSection === -1) {
-      if (!isReadingViewActive()) {
-        stateRefs.lastSectionIndex = -1;
-        stateRefs.globalManualCharOffset = 0;
-        stateRefs.visitedSections.clear();
-        stateRefs.visitedSectionTotals.clear();
-        stateRefs.imageSections.clear(); // [FIX:yatsu]
-        stateRefs.seenSections.clear();
-        stateRefs.lastDir = 1;
-        _lastProgressVal = null;
-        _sessionStartProgress = null;
-        stateRefs.baseChars = 0;
-        resetTtuDbSession(); // [FIX:ttudb]
-        stateRefs.prevSec = -1;
-        stateRefs.prevCur = 0;
-      }
-    } else {
-      if (isPaginated) {
-        // POSITION-BASED MODEL: nothing to accumulate here. The whole-book read
-        // count is recomputed live in recalc via paginatedReadChars().
-        //
-        // UNREAD FAST-SKIP DETECTION: if we jumped forward past one or more
-        // sections that were never measured (not in visitedSectionTotals, even
-        // after gap-fill), the user scrolled so fast a page was never rendered —
-        // so we can't count it. Stop tracking rather than silently undercount.
-        if (ttuState.running && stateRefs.lastSectionTotal > 0 &&
-          activeSection > stateRefs.lastSectionIndex + 1) {
-          let skippedUnread = false;
-          for (let k = stateRefs.lastSectionIndex + 1; k < activeSection; k++) {
-            // A gap section that was never even processed (not seen as text OR
-            // image) means it was skipped so fast it never rendered → unread.
-            if (!stateRefs.seenSections.has(k)) { skippedUnread = true; break; }
-          }
-          if (skippedUnread) {
-            // Checkpoint the count where it froze and re-anchor to the new
-            // position, so resuming continues from here instead of jumping to an
-            // absolute position that would include the skipped (uncounted) gap.
-            stateRefs.baseChars = stateRefs.lastGoodChars;
-            resetTtuDbSession(); // [FIX:ttudb] checkpoint re-anchor
-            stateRefs.sessionStartSection = activeSection;
-            stateRefs.sessionStartCurrent = charData.current;
-            stateRefs.lastSectionIndex = activeSection;
-            stateRefs.lastSectionTotal = total;
-            stateRefs.prevSec = activeSection;
-            stateRefs.prevCur = charData.current;
-            triggerSkipStop();
-            return true;
-          }
-        }
-      } else {
-        // RETAIN THE ORIGINAL CONTINUOUS MODE OFFSET MECHANISM UNCHANGED
-        if (activeSection > stateRefs.lastSectionIndex) {
-          if (stateRefs.visitedSections.has(activeSection)) {
-            stateRefs.globalManualCharOffset = stateRefs.visitedSections.get(activeSection) || 0;
-          } else {
-            // Commit current section total before jumping to ensure mathematical precision
-            stateRefs.globalManualCharOffset += stateRefs.lastSectionTotal;
-            stateRefs.visitedSections.set(activeSection, stateRefs.globalManualCharOffset);
-          }
-        } else {
-          if (stateRefs.visitedSections.has(activeSection)) {
-            stateRefs.globalManualCharOffset = stateRefs.visitedSections.get(activeSection) || 0;
-          } else {
-            stateRefs.globalManualCharOffset = Math.max(0, stateRefs.globalManualCharOffset - total);
-            stateRefs.visitedSections.set(activeSection, stateRefs.globalManualCharOffset);
-          }
-        }
-      }
-
-      stateRefs.lastSectionIndex = activeSection;
-      stateRefs.lastSectionTotal = total;
-
-      _transitionGraceUntil = Date.now() + 400;
-
-      if (ttuState.running) stabilizer.runSilentGracePeriodIfJiten();
-      else stabilizer.runGracePeriodIfJiten();
-    }
-    return true;
-  } else if (stateRefs.lastSectionIndex === activeSection && activeSection !== -1) {
-    if (measured && total > stateRefs.lastSectionTotal) {
-      stateRefs.lastSectionTotal = total;
-      recordSectionTotal(activeSection, total); // [FIX:yatsu] was: visitedSectionTotals.set (unguarded)
-    }
-  }
-  return false;
-}
-
-// POSITION-BASED paginated read count. Whole-book chars read this session =
-// sum of section totals from the session-start section up to (not including) the
-// active section, plus progress within the active section, minus the start
-// offset. Recomputed every tick so backtrack shrinks it and re-advance is exact.
-// Only sections actually visited contribute; skipped sections self-heal on visit.
-// Stops tracking when the user scrolled past a section that never rendered (so we
-// could not count it). Pauses the timer without committing a partial sync and
-// fires a one-shot notice for the dropdown. No persistent flag, so it never
-// re-appears on reopen or reset.
-function triggerSkipStop() {
-  if (!ttuState.running) return;
-  // [FIX:ttudb] No skip-stop while the DB/live solution is driving this session —
-  // exploredCharCount is read directly, so a fast page-skip is counted correctly
-  // and there is nothing to stop for.
-  if (_dbEverActive) return;
-  _autoPauseInProgress = true;
-  ttuState.running = false;
-  _autoPauseInProgress = false;
-  const w = document.getElementById('nt-ttu-chrono-wrapper');
-  if (w) {
-    w.dispatchEvent(new CustomEvent('nt-skip-pause'));
-    w.dispatchEvent(new CustomEvent('nt-linker-refresh'));
-  }
-}
-
-// ── Position model (absolute, book-origin) ──
-// absBelow(s)   = chars in all visited sections with index < s
-// absThrough(s) = chars in all visited sections with index <= s
-// Both sum over the WHOLE map (not bounded by session start), so sections
-// recorded later cancel out of the (now - start) difference. Read count =
-// baseChars + max(0, positionNow - positionAtSessionStart).
-function absBelow(section: number): number {
-  let sum = 0;
-  for (const [idx, tot] of stateRefs.visitedSectionTotals.entries()) {
-    if (idx < section) sum += tot;
-  }
-  return sum;
-}
-function absThrough(section: number): number {
-  return absBelow(section) + (stateRefs.visitedSectionTotals.get(section) || 0);
-}
-function sessionBasePos(): number {
-  return absBelow(stateRefs.sessionStartSection) + stateRefs.sessionStartCurrent;
-}
-
-// [FIX:yatsu] Single chokepoint for recording a section total. Two guards:
-//  1) Never write under an index seen as a settled image page (image-index reuse).
-//  2) FIRST-WINS per index: once a section's total is recorded, it is never
-//     overwritten. In paginated ttu/Yatsu/Yomiyasu the extractor reports a
-//     section's FULL char total on first settled sight, so a section's size never
-//     legitimately changes. Yatsu briefly mislabels a section's content with an
-//     ADJACENT section's index during a fast flip (e.g. section 37's 983 chars
-//     reported under index 36, whose real total is 111); the old monotonic-max
-//     rule let that larger phantom overwrite the correct value and inflate every
-//     later absBelow (the 16,317-vs-1,239 over-count). First-wins keeps the
-//     correct first reading and ignores the transient.
-function recordSectionTotal(idx: number, total: number): void {
-  if (idx < 0 || total <= 0) return;
-  if (stateRefs.imageSections.has(idx)) return;
-  if (stateRefs.visitedSectionTotals.has(idx)) return; // first-wins
-  stateRefs.visitedSectionTotals.set(idx, total);
-}
-
-// Reads the reader's progress indicator as a single monotonic number. Format
-// varies ("45.6%", "1234 / 5678", "12,345 chars") so we take the FIRST numeric
-// token, which is always monotonic with book position. Returns null if absent.
-function readReaderProgress(): number | null {
-  const el = document.querySelector('div[title="Click to copy Progress"]');
-  if (!el || !el.textContent) return null;
-  const m = el.textContent.replace(/,/g, '').match(/-?\d+(?:\.\d+)?/);
-  return m ? parseFloat(m[0]) : null;
-}
-
-// Refreshes stateRefs.lastDir from the progress delta. Unlike the per-section
-// inference (which only runs on real text pages), this updates on EVERY recalc
-// including image flips, so the image branch reads a direction that reflects the
-// flip ONTO the image — not stale intra-section reading direction. When progress
-// is unchanged (idle ticks on the same page) lastDir is left as-is, preserving
-// the arrival direction.
-function refreshDirFromProgress(): void {
-  const prog = readReaderProgress();
-  if (prog === null) return;
-  if (_lastProgressVal !== null && prog !== _lastProgressVal) {
-    stateRefs.lastDir = prog > _lastProgressVal ? 1 : -1;
-  }
-  _lastProgressVal = prog;
-}
-
-// Whole-book chars read this session. Absolute difference, so going BACKWARD
-// below the start section clamps to 0 (re-reading earlier than where you began
-// adds nothing) instead of mixing per-section `current` values.
-function paginatedReadChars(activeSection: number, current: number): number {
-  const now = absBelow(activeSection) + current;
-  const v = now - sessionBasePos();
-  // Clamp the RESULT at 0, not the travel delta. When baseChars is a checkpoint
-  // (skip-stop / resume re-anchor), backward travel must subtract below it so the
-  // count keeps decreasing instead of freezing at baseChars. When baseChars is 0
-  // (fresh session) this is identical to the old `max(0, v)` behavior.
-  return Math.max(0, stateRefs.baseChars + v);
-}
-
-function recalculateChars(force = false) {
-  // Guard clause to block execution on inactive frames (such as Yomiyasu's parent document)
-  if (!document.getElementById('nt-ttu-chrono-wrapper')) {
-    return;
-  }
-  if (!ttuState.running) {
-    return;
-  }
-  if (stabilizer.getGracePeriodActive()) {
-    return;
-  }
-  const now = Date.now();
-  if (!force && (now - _lastRecalculateTime < RECALCULATE_THROTTLE_MS)) {
-    if (scrollTimeout) clearTimeout(scrollTimeout);
-    scrollTimeout = setTimeout(() => { recalculateChars(); }, RECALCULATE_THROTTLE_MS);
-    return;
-  }
-  if (!force) {
-    _lastRecalculateTime = now;
-  }
-
-  if (!isReadingViewActive()) {
-    // Page turns briefly unmount the reader container. A single negative read is
-    // NOT a real stop — confirm the absence is sustained before pausing, and
-    // never pause while a transition grace window is open (Bug 4).
-    if (Date.now() < _transitionGraceUntil) return;
-    setTimeout(() => {
-      if (ttuState.running && !isReadingViewActive() && Date.now() >= _transitionGraceUntil) {
-        _autoPauseInProgress = true;
-        ttuState.running = false;
-        _autoPauseInProgress = false;
-        const w = document.getElementById('nt-ttu-chrono-wrapper');
-        if (w) w.dispatchEvent(new CustomEvent('nt-linker-refresh'));
-      }
-    }, 350);
-    return;
-  }
-
-  // [FIX:ttudb] ── PRIMARY SOURCE: ttu's own exploredCharCount ─────────────────
-  // Prefer the LIVE value (zero-lag, from the page.change bridge); fall back to
-  // the debounced IndexedDB value (exact at rest) when live isn't available yet
-  // (before the first page-turn) or the bridge couldn't inject. Both are the same
-  // furigana-free quantity, so they share one coordinate system — mixing across
-  // ticks is safe. When neither resolves, the geometric path below runs.
-  const _liveExplored = readTtuLiveExplored();
-  const dbProg: { explored: number } | null =
-    _liveExplored != null ? { explored: _liveExplored } : readTtuDbProgress();
-  if (dbProg) {
-    setCountSource(_liveExplored != null ? 'live' : 'db');
-    _dbEverActive = true; // [FIX:ttudb] DB solution is driving this session
-    // Re-anchor ONLY when (a) entering DB mode (fresh session / switch back from
-    // the geometric fallback) or (b) resuming after a pause (_needsRebase, set by
-    // the running false->true transition). Carrying the displayed value as
-    // baseChars and anchoring at the current explored count keeps the count
-    // continuous and ensures scrolling done WHILE PAUSED is not counted.
-    // No skip-stop and no jiten-layout grace here: the value is authoritative.
-    if (!_dbIsSource || stateRefs.ttuDbBaseExplored === null || _needsRebase) {
-      stateRefs.baseChars = stateRefs.lastGoodChars;
-      stateRefs.ttuDbBaseExplored = dbProg.explored;
-      _dbIsSource = true;
-      _needsRebase = false;
-    }
-    // Only the OUTER clamp. Scrolling BACK (incl. a fast jump to the very start)
-    // must REDUCE the count and reach 0 at the session's start position, so the
-    // inner delta is NOT clamped at 0 (that was the "stuck on a previous number"
-    // bug). baseChars - anchor encodes -(session-start position), so returning to
-    // the book start lands the count exactly on 0.
-    const dbVal = Math.max(0, stateRefs.baseChars + (dbProg.explored - stateRefs.ttuDbBaseExplored));
-    stateRefs.lastGoodChars = dbVal;
-    ttuState.chars = dbVal;
-
-    const wrapper = document.getElementById('nt-ttu-chrono-wrapper');
-    if (wrapper) wrapper.dispatchEvent(new CustomEvent('nt-linker-refresh'));
-    return; // authoritative — geometric extraction skipped
-  }
-
-  // [FIX:ttudb] No live/DB value → fall back to the ORIGINAL geometric path below.
-  if (_dbIsSource) {
-    // Leaving DB mode mid-session: carry the displayed value so the geometric
-    // session re-anchors from it (no reset to zero), then run the original code.
-    _dbCarryChars = stateRefs.lastGoodChars;
-    _dbIsSource = false;
-    _needsRebase = true;
-  }
-  setCountSource('fallback');
-
-  const charData = extractAdvancedCharCount(undefined, ttuState.running);
-  if (charData !== null) {
-    // Resume re-anchor: when the timer just went paused -> running, re-anchor the
-    // paginated session to the CURRENT position while keeping the displayed count.
-    // This makes the count continue from where it was instead of jumping to an
-    // absolute position that grew while paused (scrolling while paused must not
-    // be counted). Done before any transition processing so state stays clean.
-    if (_needsRebase && !charData.isPaginated) _needsRebase = false;
-    if (_needsRebase && charData.isPaginated) {
-      // Reset pending: resetSession cleared the refs (lastSectionIndex = -1).
-      // Do NOT restore the old lastGoodChars here — drop the flag and fall
-      // through so checkAndProcessSectionTransition runs initSessionRefs and the
-      // session starts cleanly from zero.
-      if (stateRefs.lastSectionIndex === -1) {
-        _needsRebase = false;
-      } else {
-        const active = charData.sectionIndex !== null ? charData.sectionIndex : stateRefs.lastSectionIndex;
-        if (!charData.isLayoutDeferred && Number(charData.total) > 0) {
-          stateRefs.baseChars = stateRefs.lastGoodChars;
-          resetTtuDbSession(); // [FIX:ttudb] resume re-anchor
-          stateRefs.sessionStartSection = active;
-          stateRefs.sessionStartCurrent = charData.current;
-          stateRefs.lastSectionIndex = active;
-          stateRefs.lastSectionTotal = Number(charData.total);
-          recordSectionTotal(active, Number(charData.total)); // [FIX:yatsu] was: visitedSectionTotals.set (unguarded)
-          stateRefs.seenSections.add(active);
-          stateRefs.prevSec = active;
-          stateRefs.prevCur = charData.current;
-          _needsRebase = false;
-          ttuState.chars = stateRefs.lastGoodChars;
-          const w = document.getElementById('nt-ttu-chrono-wrapper');
-          if (w) w.dispatchEvent(new CustomEvent('nt-linker-refresh'));
-          return; // next tick computes from the new anchor; no jump
-        } else {
-          // Resumed on an image / loading page: hold the frozen value, keep the
-          // flag, and rebase once a real page is active.
-          ttuState.chars = stateRefs.lastGoodChars;
-          const w = document.getElementById('nt-ttu-chrono-wrapper');
-          if (w) w.dispatchEvent(new CustomEvent('nt-linker-refresh'));
-          return;
-        }
-      }
-    }
-
-    // Synchronize section boundary and manual offset before applying the local paragraph count
-    const didTransition = checkAndProcessSectionTransition(charData);
-
-    const current = charData.current;
-    if (stateRefs.globalSessionStartChar === -1) {
-      stateRefs.globalSessionStartChar = current;
-      stateRefs.sectionStartChar = current;
-    }
-    if (Date.now() < _transitionGraceUntil) {
-      if (!charData.isPaginated) {
-        stateRefs.globalSessionStartChar = current; // continuous: re-anchor, skip emit
-        return;
-      }
-      // paginated: fall through — baseline already set by the transition handler
-    }
-
-    if (charData.isPaginated) {
-      // Gap-fill ONLY when the section changed (window slid). Records totals for
-      // every section currently mounted, so chapters the window passed during
-      // fast scroll still contribute. Per-paragraph counts are WeakMap-cached, so
-      // this is bounded; gating on transition keeps it off the idle hot path.
-      if (didTransition) {
-        const allTotals = extractAllSectionTotals();
-        for (const [idx, tot] of allTotals) {
-          recordSectionTotal(idx, tot); // [FIX:yatsu] was: unguarded set
-        }
-      }
-
-      const activeSection = charData.sectionIndex !== null ? charData.sectionIndex : stateRefs.lastSectionIndex;
-      if (stateRefs.sessionStartSection === -1) {
-        stateRefs.sessionStartSection = activeSection;
-        stateRefs.sessionStartCurrent = current;
-      }
-      // Keep lastDir honest from the reader's monotonic progress where it's
-      // exposed (ttsu/yomiyasu). It now only breaks ties in the image branch and
-      // feeds continuous-mode direction; the image count itself no longer depends
-      // on it being correct.
-      refreshDirFromProgress();
-      // Freeze on image pages (total=0) and during chapter loading. An image has
-      // no reading progress, and its section index is unreliable on Yomiyasu
-      // (content-less pages reuse a stale key), so holding the last value is the
-      // correct behavior and avoids the drop-to-0 blip.
-      if (charData.isLayoutDeferred) {
-        // Genuine chapter loading — layout not measured. Hold the last value.
-        ttuState.chars = stateRefs.lastGoodChars;
-      } else if (!charData.total || Number(charData.total) === 0) {
-        // BACK-TO-START GUARD. Fast backward flips land on unmeasured pages, so
-        // lastSectionIndex stays pinned high and the closest-bracket below would
-        // keep returning the old high value — the count sticks instead of reaching
-        // 0 at the beginning. When there's reliable evidence we're at/before the
-        // session start, trust the position model: free the count to fall to 0 and
-        // release the pin so later ticks compute normally.
-        //   • sectionIndex 0 is the GENUINE first section (never the stale reused
-        //     image key, which is a higher constant), so it's unambiguous.
-        //   • progress <= session-start progress means we've scrolled back to/before
-        //     where the session began (reader-agnostic where progress exists).
-        const sIdx = charData.sectionIndex;
-        const progNow = readReaderProgress();
-        const atStart =
-          (sIdx !== null && sIdx <= 0) ||
-          (progNow !== null && _sessionStartProgress !== null && progNow <= _sessionStartProgress);
-        if (atStart) {
-          const startSec = (sIdx !== null && sIdx >= 0) ? sIdx : 0;
-          const cur = Math.max(0, charData.current || 0);
-          const val = Math.max(0, stateRefs.baseChars + ((absBelow(startSec) + cur) - sessionBasePos()));
-          stateRefs.lastSectionIndex = startSec; // release the high pin
-          stateRefs.prevSec = startSec;
-          stateRefs.prevCur = cur;
-          stateRefs.lastGoodChars = val;
-          ttuState.chars = val;
-        } else {
-          // Image page. Chars read while on an image == all real text in sections
-          // BEFORE it. When the image's OWN section index is trustworthy (a fresh
-          // index, not a known text section being reused), that is exactly
-          // absBelow(imageSectionIndex) and is direction-independent — this is the
-          // correct value on ttu/Yatsu, whose image pages get their own sequential
-          // index.
-          //
-          // [FIX:image] The previous "closest boundary to lastGoodChars" heuristic
-          // was structurally biased: in paginated mode `current` stays 0 until you
-          // leave a section, so lastGoodChars == the section-START value (belowVal).
-          // "Closest" therefore ALWAYS picked belowVal on a forward flip onto an
-          // image, dropping the just-finished section's chars (the -136 / -983
-          // under-count) until the next real section healed it.
-          //
-          // Fallback (readers like Yomiyasu that reuse a stale text-section index
-          // for images): bracket the pinned last real section and choose by travel
-          // direction — forward credits the finished section (throughVal), backward
-          // excludes it (belowVal). Direction here is set by real-text section
-          // movement on the page just before the image, so it is reliable at
-          // arrival even without a readable progress indicator.
-          const imgSec = charData.sectionIndex;
-          const throughVal = Math.max(0, stateRefs.baseChars + (absThrough(stateRefs.lastSectionIndex) - sessionBasePos()));
-          const belowVal = Math.max(0, stateRefs.baseChars + (absBelow(stateRefs.lastSectionIndex) - sessionBasePos()));
-          let val: number;
-          let imgPath: string;
-          // [FIX:yomiyasu] Trust the image's own index ONLY when it is a fresh
-          // index AT OR AFTER the last real section. Yomiyasu reuses a stale low
-          // key for images (e.g. index 2 while reading section 6); absBelow(2) is 0,
-          // which dropped the count to 0 on every image. Requiring imgSec >=
-          // lastSectionIndex rejects that stale key and falls back to the
-          // direction-based boundary, which is correct on Yomiyasu.
-          if (imgSec !== null && imgSec >= 0 && imgSec >= stateRefs.lastSectionIndex &&
-            !stateRefs.visitedSectionTotals.has(imgSec)) {
-            val = Math.max(0, stateRefs.baseChars + (absBelow(imgSec) - sessionBasePos()));
-            imgPath = 'absBelow(imgSec)';
-          } else {
-            val = stateRefs.lastDir >= 0 ? throughVal : belowVal;
-            imgPath = 'dir-fallback';
-          }
-          stateRefs.lastGoodChars = val;
-          ttuState.chars = val;
-        }
-      } else {
-        // Real text page: infer travel direction from section/position movement.
-        if (activeSection > stateRefs.prevSec) stateRefs.lastDir = 1;
-        else if (activeSection < stateRefs.prevSec) stateRefs.lastDir = -1;
-        else if (current > stateRefs.prevCur) stateRefs.lastDir = 1;
-        else if (current < stateRefs.prevCur) stateRefs.lastDir = -1;
-        stateRefs.prevSec = activeSection;
-        stateRefs.prevCur = current;
-
-        const val = paginatedReadChars(activeSection, current);
-        stateRefs.lastGoodChars = val;
-        ttuState.chars = val;
-      }
-    } else {
-      // ── CONTINUOUS MODE — UNCHANGED ──
-      if (!charData.total || Number(charData.total) === 0 || charData.isLayoutDeferred) {
-        ttuState.chars = stateRefs.globalManualCharOffset + stateRefs.lastSectionTotal;
-      } else {
-        let diff = current - stateRefs.globalSessionStartChar;
-        if (diff < 0) diff = 0;
-        ttuState.chars = diff + stateRefs.globalManualCharOffset;
-      }
-    }
-
-    const wrapper = document.getElementById('nt-ttu-chrono-wrapper');
-    if (wrapper) wrapper.dispatchEvent(new CustomEvent('nt-linker-refresh'));
-  }
-}
-
-function setupProgressObserver() {
-  if (progressObserver) return;
-  const target = document.querySelector('div[title="Click to copy Progress"]');
-  if (!target) return;
-  progressObserver = new MutationObserver(() => {
-    if (ttuState.running && isReadingViewActive()) {
-      recalculateChars();
-    }
-  });
-  progressObserver.observe(target, { childList: true, subtree: true });
-}
-
-function runInstantThemeSync() {
-  const activeThemeCfg = getActiveThemeConfig(currentConfig);
-  const adapter = getActiveReaderAdapter();
-  const originalName = adapter ? adapter.name : null;
-  if (adapter && originalName && (originalName.includes('Yatsu') || originalName.includes('YomiYasu'))) {
-    safelySetAdapterName(adapter, 'ッツ Ebook Reader');
-  }
-  applyActiveTheme(activeThemeCfg).catch(() => { });
-  if (adapter && originalName) {
-    safelySetAdapterName(adapter, originalName);
-  }
-}
-
-function scheduleInstantThemeSync() {
-  if (_instantThemeSyncScheduled) return;
-  const now = Date.now();
-  const timeSinceLastSync = now - _lastThemeSyncTime;
-
-  if (timeSinceLastSync < THEME_SYNC_THROTTLE_MS) {
-    _instantThemeSyncScheduled = true;
-    setTimeout(() => {
-      _instantThemeSyncScheduled = false;
-      if ((window as any).__nt_applying_theme__) return;
-      _lastThemeSyncTime = Date.now();
-      runInstantThemeSync();
-    }, THEME_SYNC_THROTTLE_MS - timeSinceLastSync);
-    return;
-  }
-
-  _instantThemeSyncScheduled = true;
-  requestAnimationFrame(() => {
-    _instantThemeSyncScheduled = false;
-    if ((window as any).__nt_applying_theme__) return;
-    _lastThemeSyncTime = Date.now();
-    runInstantThemeSync();
-  });
-}
-
-// Deep, geometric evaluation of sidebars, dialogs, and settings drawers 
-function isYatsuSidebarOpen(): boolean {
-  if (window.location.hostname !== 'app.yatsu.moe') return false;
-  const now = Date.now();
-  if (now - _lastYatsuSidebarCheckTime < YATSU_SIDEBAR_CHECK_TTL) {
-    return _cachedYatsuSidebarOpen;
-  }
-  _lastYatsuSidebarCheckTime = now;
-
-  const body = document.body;
-  if (!body) {
-    _cachedYatsuSidebarOpen = false;
-    return false;
-  }
-
-  // Query strictly semantic sidebar, dialog, and accessibility tags.
-  // This executes instantly and returns 0 items during active reading (99.9% of the session)
-  const els = document.querySelectorAll('aside, dialog, [role="dialog"], [role="menu"]');
-
-  for (let i = 0; i < els.length; i++) {
-    const el = els[i] as HTMLElement;
-    const id = el.id || '';
-    const className = el.className || '';
-
-    const idStr = typeof id === 'string' ? id.toLowerCase() : '';
-    const classStr = typeof className === 'string' ? className.toLowerCase() : '';
-
-    // 1. Skip our own extension elements to prevent self-triggering
-    if (idStr.includes('nt-') || classStr.includes('nt-') || el.closest('#nt-ttu-chrono-wrapper') || el.closest('#nt-overlay')) {
-      continue;
-    }
-
-    // 2. Skip hover popups, lookup dictionaries, and translation tools
-    if (
-      classStr.includes('jiten') || classStr.includes('yomichan') || classStr.includes('yomichan') || classStr.includes('yomitan') || classStr.includes('anki') || classStr.includes('jpdb') || classStr.includes('lookup') || classStr.includes('popup') ||
-      idStr.includes('jiten') || idStr.includes('yomichan') || idStr.includes('yomitan') || idStr.includes('anki') || idStr.includes('jpdb') || idStr.includes('lookup') || idStr.includes('popup')
-    ) {
-      continue;
-    }
-
-    // 3. Verify element geometry
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) {
-      continue;
-    }
-
-    // 4. Verify element visibility in computed style
-    const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
-      continue;
-    }
-
-    // 5. Read computed z-index to isolate overlays and drawers (usually z-index >= 30)
-    const zIndexStr = style.zIndex;
-    const zIndex = parseInt(zIndexStr, 10);
-    if (isNaN(zIndex) || zIndex < 30) {
-      continue;
-    }
-
-    // 6. Geometric Classification:
-
-    // A. Backdrop / Full Screen Overlay: covers almost the entire viewport
-    const isBackdrop = rect.width >= window.innerWidth * 0.9 && rect.height >= window.innerHeight * 0.9;
-
-    // B. Sidebar / Drawer / Vertical Panel: spans vertically with height > 70% of screen, and reasonable width
-    const isSidePanel = rect.height >= window.innerHeight * 0.7 && rect.width >= 150 && rect.width <= 600;
-
-    // C. Modal Dialog / Centered settings: floating dialog positioned away from top/bottom bounds
-    const isModalDialog = rect.height >= 120 && rect.width >= 200 && rect.top > 80 && rect.bottom < window.innerHeight - 80;
-
-    if (isBackdrop || isSidePanel || isModalDialog) {
-      _cachedYatsuSidebarOpen = true;
-      return true;
-    }
-  }
-
-  _cachedYatsuSidebarOpen = false;
-  return false;
-}
-
-async function setupTTUChronometer() {
-  if (isChronoInitializing) return;
-  const active = isReadingViewActive();
-  if (!active) {
-    const wrapper = document.getElementById('nt-ttu-chrono-wrapper');
-    if (wrapper) wrapper.remove();
-    return;
-  }
-  if (document.getElementById('nt-ttu-chrono-wrapper')) return;
-
-  // Invalidate stale insert point caches before attempting a fresh chronometer initialization
-  _insertPointCache = null;
-  clearExtractorCache();
-
-  isChronoInitializing = true;
-  try {
-    const pt = findTTUInsertPoint();
-    if (!pt) return;
-
-    const wrapper = document.createElement('div');
-    wrapper.id = 'nt-ttu-chrono-wrapper';
-
-    // [FIX:yomiyasu-overlay] Mark Yomiyasu wrapper with nt-yomiyasu-floating
-    // so the position:fixed CSS rule in TtuChronoDropdown.svelte activates and
-    // keeps the icon pinned even when its adjacent fixed bar is display:none.
-    const isYomiyasuFrame = getActiveReaderAdapter()?.hostname === 'manga.manabe.es';
-    if (isYomiyasuFrame) wrapper.classList.add('nt-yomiyasu-floating');
-    const isFloating = !document.getElementById('ttu-page-footer') && !document.querySelector('div[title="Click to copy Progress"]');
-    if (isFloating) wrapper.classList.add('nt-floating');
-
-    pt.el.insertAdjacentElement(pt.pos, wrapper);
-
-    const adapter = getActiveReaderAdapter(); // Resolved active adapter in this scope
-
-    mountedChronoComponent = mount(TtuChronoDropdown, {
-      target: wrapper,
-      props: {
-        ttuState,
-        stateRefs,
-        getTTUTitle,
-        parseTitleWithConfig,
-        extractTTUCharCount: () => extractAdvancedCharCount(undefined, ttuState.running),
-        getReaderName,
-        getCurrentReaderConfig: () => {
-          const rCfg = getReaderConfig(currentConfig) || {};
-          return { ...rCfg, hideUnavailableActions: currentConfig.hideUnavailableActions ?? false };
-        },
-        liveSyncQueue: (force = false) => liveSyncQueue(force),
-        saveSessionAndQueue,
-      }
-    });
-
-    setupProgressObserver();
-    stabilizer.runGracePeriodIfJiten();
-
-    // Apply the active theme directly to the newly created wrapper
-    const activeThemeCfg = getActiveThemeConfig(currentConfig);
-    const originalName = adapter ? adapter.name : null;
-    if (adapter && originalName && (originalName.includes('Yatsu') || originalName.includes('YomiYasu'))) {
-      safelySetAdapterName(adapter, 'ッツ Ebook Reader');
-    }
-    applyActiveTheme(activeThemeCfg).then(() => {
-      if (adapter && originalName) {
-        safelySetAdapterName(adapter, originalName);
-      }
-    }).catch(() => { });
-
-    if ((window as any).ntChronoInterval) clearInterval((window as any).ntChronoInterval);
-
-    (window as any).ntChronoInterval = setInterval(() => {
-      if (document.hidden) {
-        if (ttuState.running) stateRefs.globalLastTick = Date.now();
-        return;
-      }
-      if (!isReadingViewActive()) {
-        if (ttuState.running && Date.now() >= _transitionGraceUntil) {
-          setTimeout(() => {
-            if (ttuState.running && !isReadingViewActive() && Date.now() >= _transitionGraceUntil) {
-              _autoPauseInProgress = true;
-              ttuState.running = false;
-              _autoPauseInProgress = false;
-              const wr = document.getElementById('nt-ttu-chrono-wrapper');
-              if (wr) wr.dispatchEvent(new CustomEvent('nt-linker-refresh'));
-            }
-          }, 350);
-        }
-        return;
-      }
-
-      if (window.location.hostname === 'app.yatsu.moe') {
-        const sidebarOpen = isYatsuSidebarOpen();
-        if (sidebarOpen && !_isYatsuSidebarCurrentlyOpen && Date.now() >= _transitionGraceUntil) {
-          _isYatsuSidebarCurrentlyOpen = true;
-          // [FIX:yatsu-mode A1] Snapshot isPaginated now so we can detect a
-          // paginated↔continuous switch that happens while the sidebar is open.
-          // recalculateChars bails when the timer is paused, so the normal
-          // mode-change detector in checkAndProcessSectionTransition is dead
-          // during this entire sidebar-open window.
-          const _modeSnap = extractAdvancedCharCount(undefined, false);
-          _yatsuModeWhenSidebarOpened = _modeSnap !== null ? _modeSnap.isPaginated : null;
-          if (ttuState.running) {
-            _wasTimerRunningBeforeYatsuSidebar = true;
-            _autoPauseInProgress = true;
-            ttuState.running = false;
-            _autoPauseInProgress = false;
-          } else {
-            _wasTimerRunningBeforeYatsuSidebar = false;
-          }
-        } else if (!sidebarOpen && _isYatsuSidebarCurrentlyOpen) {
-          _isYatsuSidebarCurrentlyOpen = false;
-
-          // [FIX:yatsu-mode A1+A2] If the reading mode changed while the sidebar
-          // was open (paginated↔continuous), perform a full session reset and
-          // suppress the automatic timer resume. The user must press ▶ explicitly
-          // to start the new-mode session. We also update lastLoggedPaginatedMode
-          // so the first post-close recalc sees no diff and skips a double-reset.
-          if (_yatsuModeWhenSidebarOpened !== null) {
-            const _modeNow = extractAdvancedCharCount(undefined, false);
-            if (_modeNow !== null && _modeNow.isPaginated !== _yatsuModeWhenSidebarOpened) {
-              // Suppress auto-resume — mode changed, this is a fresh session.
-              _wasTimerRunningBeforeYatsuSidebar = false;
-              lastLoggedPaginatedMode = _modeNow.isPaginated;
-              // Full session reset (mirrors checkAndProcessSectionTransition's
-              // mode-change block so both code paths are in sync).
-              ttuState.timeMs = 0;
-              ttuState.chars = 0;
-              // ttuState.running is already false (timer was paused when sidebar opened).
-              stateRefs.globalSessionStartChar = -1;
-              stateRefs.sectionStartChar = 0;
-              stateRefs.sessionStartSection = -1;
-              stateRefs.sessionStartCurrent = 0;
-              stateRefs.lastGoodChars = 0;
-              resetTtuDbSession(); _dbCarryChars = null; _dbEverActive = false; // [FIX:ttudb]
-              stateRefs.globalManualCharOffset = 0;
-              stateRefs.lastSectionIndex = -1;
-              stateRefs.lastSectionTotal = 0;
-              stateRefs.visitedSections.clear();
-              stateRefs.visitedSectionTotals.clear();
-              stateRefs.imageSections.clear();
-              stateRefs.seenSections.clear();
-              stateRefs.lastDir = 1;
-              _lastProgressVal = null;
-              _sessionStartProgress = null;
-              stateRefs.baseChars = 0;
-              stateRefs.prevSec = -1;
-              stateRefs.prevCur = 0;
-              stateRefs.globalLastTick = Date.now();
-              const _wr = document.getElementById('nt-ttu-chrono-wrapper');
-              if (_wr) _wr.dispatchEvent(new CustomEvent('nt-linker-refresh'));
-            }
-          }
-          _yatsuModeWhenSidebarOpened = null;
-
-          // Resume only if the timer was running before AND the mode was not
-          // changed during the sidebar session (cleared above if mode changed).
-          if (_wasTimerRunningBeforeYatsuSidebar) {
-            ttuState.running = true;
-            stateRefs.globalLastTick = Date.now();
-          }
-        }
-      }
-
-      if (ttuState.running && !stabilizer.getGracePeriodActive()) {
-        const now = Date.now();
-        const elapsed = now - stateRefs.globalLastTick;
-        ttuState.timeMs += elapsed;
-
-        const dropdown = document.getElementById('nt-ttu-dropdown');
-        const isDropdownOpen = !!(dropdown && dropdown.classList.contains('open'));
-
-        if (!stabilizer.getSilentGraceActive() && isDropdownOpen) {
-          // Single source of truth. The old inline copy computed chars with a
-          // different formula than recalculateChars (paginated used `current +
-          // offset` with no section baseline), which desynced on transitions and
-          // fed the fast-scroll / skyrocket bugs. Route everything through recalc.
-          recalculateChars();
-        }
-        stateRefs.globalLastTick = now;
-
-        const lastSec = Math.floor((ttuState.timeMs - elapsed) / 1000);
-        const currSec = Math.floor(ttuState.timeMs / 1000);
-        if (currSec !== lastSec) {
-          const wr = document.getElementById('nt-ttu-chrono-wrapper');
-          if (wr) wr.dispatchEvent(new CustomEvent('nt-linker-refresh'));
-        }
-        if (_cachedAutoSave !== false) liveSyncQueue();
-      }
-    }, 200);
-  } finally {
-    isChronoInitializing = false;
-  }
-}
-
-function isTargetInIgnoredContainer(target: Node): boolean {
-  const element = target.nodeType === Node.ELEMENT_NODE ? (target as HTMLElement) : target.parentElement;
-  if (!element) return false;
-  return !!element.closest('#nt-ttu-chrono-wrapper, #nt-overlay, [class*="nt-toast"]');
-}
-
-if (isRelevantFrame) {
-  const handleScrollUpdate = () => {
-    if (!ttuState.running) return;
-    if (scrollTimeout) clearTimeout(scrollTimeout);
-    scrollTimeout = setTimeout(() => {
-      if (!isReadingViewActive() || stabilizer.getGracePeriodActive()) return;
-      recalculateChars();
-    }, 150);
-  };
-
-  _on(window, 'scroll', handleScrollUpdate, { passive: true, capture: true });
-  _on(window, 'resize', handleScrollUpdate, { passive: true });
-  _on(window, 'click', () => {
-    invalidateYatsuSidebarCache();
-    if (ttuState.running && isReadingViewActive() && !stabilizer.getGracePeriodActive()) {
-      setTimeout(() => { recalculateChars(true); }, 40); // Force immediate on click!
-    }
-  }, { passive: true });
-  _on(window, 'keyup', (e: KeyboardEvent) => {
-    invalidateYatsuSidebarCache();
-    if (ttuState.running && isReadingViewActive() && !stabilizer.getGracePeriodActive() && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space', 'PageUp', 'PageDown'].includes(e.key)) {
-      setTimeout(() => { recalculateChars(true); }, 40); // Force immediate on page flip key!
-    }
-  }, { passive: true });
-
-  _on(window, 'popstate', () => { invalidateReadingViewCache(); invalidateYatsuSidebarCache(); handleMutations(); });
-  _on(window, 'hashchange', () => { invalidateReadingViewCache(); invalidateYatsuSidebarCache(); handleMutations(); });
-
-  _origPushState = window.history.pushState;
-  window.history.pushState = function (...args) {
-    _origPushState!.apply(this, args);
-    invalidateReadingViewCache();
-    invalidateYatsuSidebarCache();
-    handleMutations();
-  };
-  _origReplaceState = window.history.replaceState;
-  window.history.replaceState = function (...args) {
-    _origReplaceState!.apply(this, args);
-    invalidateReadingViewCache();
-    invalidateYatsuSidebarCache();
-    handleMutations();
-  };
-  // Register reversions for both history patches so onInvalidated can restore them.
-  _allUnlisteners.push(() => {
-    if (_origPushState) { window.history.pushState = _origPushState; _origPushState = null; }
-    if (_origReplaceState) { window.history.replaceState = _origReplaceState; _origReplaceState = null; }
-  });
-
-  const forceSyncOnExit = () => {
-    if (ttuState.running && getReaderConfig(currentConfig).autoSave !== false) {
-      liveSyncQueue(true);
-    }
-  };
-  _on(document, 'visibilitychange', () => {
-    if (document.visibilityState === 'hidden') forceSyncOnExit();
-  });
-  _on(window, 'pagehide', forceSyncOnExit);
-  _on(window, 'beforeunload', forceSyncOnExit);
-
-  _on(document, 'nt-theme-lock-released', () => {
-    invalidateReadingViewCache();
-    invalidateYatsuSidebarCache();
-    handleMutations();
-  });
-}
-
-function initSessionRefs(current: number, activeSection: number, total: number, isPaginated: boolean) {
-  // Paginated now anchors to the entry `current` (not chapter start). On reload
-  // the reader restores scroll position; counting the in-section diff from that
-  // point keeps the session at 0 instead of jumping to `current` (Bug 5a).
-  stateRefs.globalSessionStartChar = current;
-  stateRefs.sectionStartChar = current;
-  stateRefs.sessionStartSection = activeSection;
-  stateRefs.sessionStartCurrent = current;
-  stateRefs.lastGoodChars = 0;
-  stateRefs.globalManualCharOffset = 0;
-  stateRefs.lastSectionIndex = activeSection;
-  stateRefs.lastSectionTotal = total;
-  stateRefs.seenSections.clear();
-  stateRefs.lastDir = 1;
-  _lastProgressVal = null;
-  _sessionStartProgress = readReaderProgress();
-  // [FIX:ttudb] Re-anchor DB session. If we are falling back from DB mode, carry
-  // the last DB value as the base so the geometric count continues from it
-  // (no reset to zero); otherwise a fresh session starts at 0.
-  resetTtuDbSession();
-  if (_dbCarryChars != null) {
-    stateRefs.baseChars = _dbCarryChars;
-    stateRefs.lastGoodChars = _dbCarryChars;
-    _dbCarryChars = null;
-  } else {
-    stateRefs.baseChars = 0;
-  }
-  stateRefs.prevSec = activeSection;
-  stateRefs.prevCur = current;
-  if (isPaginated && activeSection !== -1) stateRefs.seenSections.add(activeSection);
-  stateRefs.visitedSections.clear();
-  stateRefs.visitedSectionTotals.clear();
-  stateRefs.imageSections.clear(); // [FIX:yatsu]
-  if (isPaginated) {
-    // Do NOT pre-mark the start section in visitedSections — it must stay
-    // un-committed so leaving it commits its read exactly once.
-    if (total > 0) recordSectionTotal(activeSection, total); // [FIX:yatsu] was: visitedSectionTotals.set (unguarded)
-  } else {
-    stateRefs.visitedSections.set(activeSection, 0);
-  }
-}
-
-function isChapterLoading(): boolean {
-  const loader = document.querySelector('.fixed.inset-0.flex.items-center.justify-center');
-  if (loader && loader.querySelector('svg')) return true;
-  const contentContainer = document.querySelector('.book-content-container');
-  return !!(contentContainer && contentContainer.children.length === 0);
-}
-
-function isDictNode(node: Node): boolean {
-  if (node.nodeType === Node.TEXT_NODE) return true;
-  if (node.nodeType === Node.ELEMENT_NODE) {
-    const el = node as HTMLElement;
-    const tag = el.tagName;
-    if (tag === 'RT' || tag === 'RP' || tag === 'RUBY') return true;
-    const className = el.className;
-    let classStr = '';
-    if (typeof className === 'string') classStr = className;
-    else if (className && typeof className === 'object' && 'baseVal' in className) classStr = (className as SVGAnimatedString).baseVal || '';
-    if (classStr) {
-      const lowerClass = classStr.toLowerCase();
-      if (lowerClass.includes('jiten') || lowerClass.includes('yomichan') || lowerClass.includes('yomichan') || lowerClass.includes('yomitan')) return true;
-    }
-    if (el.getAttribute('ajb') === 'true') return true;
-  }
-  return false;
-}
-
-function scheduleMutations() {
-  if (_mutationRafScheduled) return;
-  _mutationRafScheduled = true;
-  if (_mutationTimeout) clearTimeout(_mutationTimeout);
-  _mutationTimeout = setTimeout(() => {
-    _mutationRafScheduled = false;
-    handleMutations();
-  }, 120);
-}
-
-let activeMutationObserver: MutationObserver | null = null;
-let currentObservedElement: Element | null = null;
-let rootObserver: MutationObserver | null = null;
-let rootStyleObserver: MutationObserver | null = null;
-let bodyObserver: MutationObserver | null = null;
-
-function setupOptimizedMutationObserver() {
-  if (typeof window === 'undefined' || typeof MutationObserver === 'undefined') return;
-  const isInlineTag = (tag: string) => /^(SPAN|RUBY|RT|RP|A|I|B|EM|STRONG|FONT|CODE)$/i.test(tag);
-
-  const observerCallback = (mutations: MutationRecord[]) => {
-    if ((window as any).__nt_applying_theme__) return;
-    for (const m of mutations) {
-      const target = m.target as HTMLElement;
-      if (!target) continue;
-      if (isInlineTag(target.tagName)) continue;
-      if (isTargetInIgnoredContainer(target)) continue;
-
-      let isDictionaryMutation = true;
-      const addedLen = m.addedNodes.length;
-      for (let i = 0; i < addedLen; i++) {
-        if (!isDictNode(m.addedNodes[i])) { isDictionaryMutation = false; break; }
-      }
-      if (isDictionaryMutation) {
-        const removedLen = m.removedNodes.length;
-        for (let i = 0; i < removedLen; i++) {
-          if (!isDictNode(m.removedNodes[i])) { isDictionaryMutation = false; break; }
-        }
-      }
-
-      if (!stabilizer.getGracePeriodActive() && !stabilizer.getSilentGraceActive()) {
-        let hasJitenAdded = false;
-        for (let i = 0; i < addedLen; i++) {
-          const node = m.addedNodes[i];
-          if (node.nodeType === Node.ELEMENT_NODE) {
-            const el = node as HTMLElement;
-            const cl = el.className;
-            if (el.classList.contains('jiten-word') || el.getAttribute('ajb') === 'true' || (cl && typeof cl === 'string' && cl.toLowerCase().indexOf('jiten') !== -1)) {
-              hasJitenAdded = true;
-              break;
-            }
-          }
-        }
-        if (hasJitenAdded && !_dbEverActive) {
-          // [FIX:ttudb] Only wait on jiten layout in the geometric fallback. With
-          // the DB/live solution the count comes from exploredCharCount, which is
-          // furigana-independent, so no "waiting for jiten" pause/notice is needed.
-          if (ttuState.running) stabilizer.runSilentGracePeriodIfJiten(true);
-          else stabilizer.runGracePeriodIfJiten(true);
-        }
-      }
-
-      let hasStyleTagMutation = false;
-      for (let i = 0; i < addedLen; i++) {
-        const nodeName = m.addedNodes[i].nodeName;
-        if (nodeName === 'LINK' || nodeName === 'STYLE') {
-          hasStyleTagMutation = true;
-          break;
-        }
-      }
-      if (!hasStyleTagMutation) {
-        const removedLen = m.removedNodes.length;
-        for (let i = 0; i < removedLen; i++) {
-          const nodeName = m.removedNodes[i].nodeName;
-          if (nodeName === 'LINK' || nodeName === 'STYLE') {
-            hasStyleTagMutation = true;
-            break;
-          }
-        }
-      }
-
-      if (hasStyleTagMutation && isReadingViewActive()) scheduleInstantThemeSync();
-      if (isDictionaryMutation) continue;
-
-      // Invalidate the Yatsu sidebar evaluation cache upon any core reader mutations
-      invalidateYatsuSidebarCache();
-
-      scheduleMutations();
-      break;
-    }
-  };
-
-  const findReaderContainer = (): Element | null => {
-    const selectors = ['.book-content-container', '.book-content', '[data-ref="container"]', '.reader-container', '#reader-container', '.reader-wrapper', '.writing-container', '#writing-container'];
-    for (const sel of selectors) {
-      const el = document.querySelector(sel);
-      if (el && !el.closest('#nt-ttu-chrono-wrapper, #nt-overlay, .nt-toast')) return el;
-    }
-    return null;
-  };
-
-  const startObserver = () => {
-    const targetEl = findReaderContainer() || document.body || document.documentElement;
-    if (activeMutationObserver && currentObservedElement === targetEl) return;
-    if (activeMutationObserver) activeMutationObserver.disconnect();
-
-    activeMutationObserver = new MutationObserver(observerCallback);
-    currentObservedElement = targetEl;
-    activeMutationObserver.observe(targetEl, { childList: true, subtree: true });
-    handleMutations();
-  };
-
-  rootObserver = new MutationObserver((mutations) => {
-    if ((window as any).__nt_applying_theme__) return;
-    let actualThemeChange = false;
-    for (const m of mutations) {
-      if (m.attributeName === 'class' || m.attributeName === 'data-theme') { actualThemeChange = true; break; }
-    }
-    if (actualThemeChange) {
+  listen(document, 'visibilitychange', () => controller.setVisible(document.visibilityState !== 'hidden'));
+  listen(window, 'pagehide', () => void controller.flush());
+  disposers.push(readingQueueStorage.watch((queue) => controller.onQueue(queue)));
+
+  // ── Theme ──
+  let applying = false;
+  let again = false;
+  let themeTimer: ReturnType<typeof setTimeout> | undefined;
+  const themeObserver = new MutationObserver(() => {
+    // Only the reader-matching theme depends on the page.
+    if (getActiveThemeName(config()) !== 'match-reader') return;
+    clearTimeout(themeTimer);
+    themeTimer = setTimeout(() => {
       clearThemeDetectionCache();
-      scheduleInstantThemeSync();
-      scheduleMutations();
-    }
+      void applyTheme();
+    }, 500);
   });
-  rootObserver.observe(document.documentElement, { attributes: true, subtree: true, attributeFilter: ['class', 'data-theme'] });
-
-  rootStyleObserver = new MutationObserver((mutations) => {
-    if ((window as any).__nt_applying_theme__) return;
-    let actualStyleChange = false;
-    for (const m of mutations) {
-      if (m.attributeName === 'style') { actualStyleChange = true; break; }
+  const applyTheme = async () => {
+    if (applying) {
+      again = true;
+      return;
     }
-    if (actualStyleChange) {
-      clearThemeDetectionCache();
-      scheduleInstantThemeSync();
-    }
-  });
-  rootStyleObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['style'] });
-  rootStyleObserver.observe(document.body, { attributes: true, attributeFilter: ['style'] });
-
-  bodyObserver = new MutationObserver(() => {
-    invalidateReadingViewCache();
-    invalidateYatsuSidebarCache();
-    handleMutations();
-  });
-  bodyObserver.observe(document.body, { childList: true, subtree: false });
-
-  startObserver();
-
-  _checkInterval = setInterval(() => {
-    if (!isReadingViewActive()) return;
-    const container = findReaderContainer();
-    if (container && currentObservedElement !== container) startObserver();
-  }, 1000);
-
-  window.addEventListener('unload', () => {
-    clearInterval(_checkInterval);
-    _checkInterval = null;
-    if (activeMutationObserver) activeMutationObserver.disconnect();
-    if (rootObserver) rootObserver.disconnect();
-    if (rootStyleObserver) rootStyleObserver.disconnect();
-    if (bodyObserver) bodyObserver.disconnect();
-  });
-}
-
-if (isRelevantFrame && typeof window !== 'undefined' && typeof MutationObserver !== 'undefined') {
-  setupOptimizedMutationObserver();
-}
-
-function handleMutations() {
-  const isLoaderActive = isChapterLoading();
-  if (isReadingViewActive() && isLoaderActive) {
-    if (lastLoggedPaginatedMode === false) _transitionGraceUntil = Date.now() + 400;
-    stabilizer.runGracePeriodIfJiten();
-    // Schedule a retry to handle injection once the loader finishes
-    if (!document.getElementById('nt-ttu-chrono-wrapper')) {
-      setTimeout(() => {
-        invalidateReadingViewCache();
-        handleMutations();
-      }, 250);
-    }
-    return;
-  }
-
-  const isActive = isReadingViewActive();
-  if (isActive && !_wasReadingViewActive) {
-    _wasReadingViewActive = true;
-    clearThemeDetectionCache();
-    scheduleInstantThemeSync();
-
-    ttuState.timeMs = 0;
-    ttuState.chars = 0;
-    ttuState.running = false;
-
-    const currentCount = extractAdvancedCharCount(undefined, true);
-    stateRefs.globalSessionStartChar = currentCount !== null ? currentCount.current : -1;
-    stateRefs.sectionStartChar = currentCount !== null ? currentCount.current : 0;
-    stateRefs.sessionStartSection = currentCount !== null ? (currentCount.sectionIndex ?? -1) : -1;
-    stateRefs.sessionStartCurrent = currentCount !== null ? currentCount.current : 0;
-    stateRefs.lastGoodChars = 0;
-    stateRefs.globalManualCharOffset = 0;
-    stateRefs.lastSectionIndex = -1;
-    stateRefs.lastSectionTotal = 0;
-    stateRefs.visitedSections.clear();
-    stateRefs.visitedSectionTotals.clear();
-    stateRefs.imageSections.clear(); // [FIX:yatsu]
-    stateRefs.seenSections.clear();
-    stateRefs.lastDir = 1;
-    _lastProgressVal = null;
-    _sessionStartProgress = null;
-    stateRefs.baseChars = 0;
-    resetTtuDbSession(); _dbCarryChars = null; _dbEverActive = false; // [FIX:ttudb]
-    stateRefs.prevSec = -1;
-    stateRefs.prevCur = 0;
-    stateRefs.globalLastTick = Date.now();
-    hasSyncedThisSession = false;
-
-    _wasTimerRunningBeforeYatsuSidebar = false;
-    _isYatsuSidebarCurrentlyOpen = false;
-
-    // Cache local active tab title asynchronously
-    updateCachedActiveTabTitle();
-
-    const wrapper = document.getElementById('nt-ttu-chrono-wrapper');
-    if (wrapper) {
-      wrapper.dispatchEvent(new CustomEvent('nt-linker-refresh'));
-      wrapper.dispatchEvent(new CustomEvent('nt-history-refresh'));
-    }
-  } else if (!isActive) {
-    _wasReadingViewActive = false;
-  }
-
-  const wrapper = document.getElementById('nt-ttu-chrono-wrapper');
-  const adapter = getActiveReaderAdapter();
-  if (isReadingViewActive()) {
-    const target = findTTUInsertPoint();
-    if (target) {
-      const readerCfg = getReaderConfig(currentConfig);
-      if (readerCfg.enabled !== false) {
-        if (!wrapper) setupTTUChronometer();
-        else {
-          const expectedParent = (target.pos === 'beforebegin' || target.pos === 'afterend') ? target.el.parentElement : target.el;
-          if (wrapper.parentElement !== expectedParent) target.el.insertAdjacentElement(target.pos, wrapper);
-        }
-      }
-    }
-  } else {
-    if (wrapper) {
-      if (mountedChronoComponent) {
-        unmount(mountedChronoComponent);
-        mountedChronoComponent = null;
-      }
-      wrapper.remove();
-    }
-    if (progressObserver) {
-      progressObserver.disconnect();
-      progressObserver = null;
-    }
-  }
-
-  if (wrapper && adapter) adapter.onUpdateStyles?.(wrapper);
-  if (ttuState.running && isReadingViewActive()) setupProgressObserver();
-
-  // Synchronous and immediate section boundary verification wrapped in active frame guard
-  if (document.getElementById('nt-ttu-chrono-wrapper')) {
-    const charData = extractAdvancedCharCount(undefined, ttuState.running);
-    if (charData !== null) {
-      // Best-effort gap-fill on every DOM swap: chapters that mount only briefly
-      // during a fast page-turn may never be the "active" section at a recalc
-      // tick, but they pass through here. Records any newly-mounted section total.
-      if (charData.isPaginated && ttuState.running) {
-        const allTotals = extractAllSectionTotals();
-        for (const [idx, tot] of allTotals) {
-          recordSectionTotal(idx, tot); // [FIX:yatsu] was: unguarded set
-        }
-      }
-      const didTransition = ttuState.running ? checkAndProcessSectionTransition(charData) : false;
-      if (didTransition) {
-        recalculateChars(true); // Force immediate synchronously drawn update bypassing throttle
-      }
-    }
-  }
-
-  if (!adapter) {
-    if (window.self !== window.top && currentConfig.overlayPosition !== 'hidden' && !getOverlayDismissed()) {
-      const overlay = overlayController.getOverlayElement();
-      if (!overlay) overlayController.checkAndRunOverlay(currentConfig, { get value() { return isAnalyzingPage; }, set value(v) { isAnalyzingPage = v; } });
-    }
-  }
-
-  if (isReadingViewActive() && !document.getElementById('nt-ttu-chrono-wrapper')) {
-    setTimeout(() => {
-      if (isReadingViewActive() && !document.getElementById('nt-ttu-chrono-wrapper')) {
-        invalidateReadingViewCache();
-        handleMutations();
-      }
-    }, 250);
-  }
-}
-
-if (isRelevantFrame && typeof browser !== 'undefined' && browser.runtime && browser.runtime.onMessage) {
-  const _onMsgHandler = (req: any, _s: any, sendResponse: any) => {
-    if (req.action === 'GET_ACTIVE_TIME') {
-      const nt = (window as any).__nt_tracker_session_active_ms__;
-      if (nt && nt.getTotal) sendResponse({ minutes: Math.floor(nt.getTotal() / 60000) });
-    }
-    if (req.action === 'SHOW_TOAST') {
-      if (window.self !== window.top) return;
-      const title = String(req.title || '');
-      const msg = req.message || '';
-      showToast(title, msg, title.toLowerCase().includes('fail') || title.toLowerCase().includes('error'));
-    }
+    applying = true;
+    // Not observing while our own variables are written.
+    themeObserver.disconnect();
+    do {
+      again = false;
+      await applyActiveTheme(config());
+    } while (again);
+    applying = false;
+    const attributes = { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] };
+    themeObserver.observe(document.documentElement, attributes);
+    themeObserver.observe(document.body, attributes);
+    if (document.head) themeObserver.observe(document.head, { childList: true });
   };
-  browser.runtime.onMessage.addListener(_onMsgHandler);
-  _allUnlisteners.push(() => {
-    try { browser.runtime.onMessage.removeListener(_onMsgHandler); } catch { /* noop */ }
-  });
-}
 
-if (isRelevantFrame) {
-  _on(window, 'message', (event: MessageEvent) => {
-    if (event.data?.action === 'SHOW_TOAST') {
-      if (window.self !== window.top) return;
-      const title = String(event.data.title || '');
-      const msg = event.data.message || '';
-      showToast(title, msg, event.data.error || title.toLowerCase().includes('fail') || title.toLowerCase().includes('error'));
+  // ── The button and the reading loop ──
+  const hideDashboard = () => {
+    dashboard?.dispose();
+    dashboard = null;
+  };
+  const showDashboard = () => {
+    const insert = findReaderInsertPoint(id, document);
+    if (!dashboard) {
+      dashboard = mountReaderDashboard(controller, { insert });
+      if (source) dashboard.host.setAttribute('data-nt-count-source', source);
+      void applyTheme();
+    } else {
+      // The footer can come and go (Yatsu's zen mode).
+      const parent = !insert ? document.body
+        : insert.pos === 'beforebegin' || insert.pos === 'afterend' ? insert.el.parentElement : insert.el;
+      if (dashboard.host.parentElement === parent) return;
+      dashboard.move(insert);
     }
-  });
-}
+    adapter.onUpdateStyles?.(dashboard.host);
+  };
 
-function startTimeTracker() {
-  if ((window as any).__nt_timer_instance__) {
-    try {
-      (window as any).__nt_timer_instance__.destroy();
-    } catch {
-      /* Left over from an invalidated script context; it is replaced right below. */
+  let drawerOpen = false;
+  let inactiveSince = 0;
+  let ticks = 0;
+  const tick = () => {
+    if (!window.location.pathname.includes('/settings') && adapter.isReadingViewActive(document)) {
+      inactiveSince = 0;
+      controller.checkBook();
+      if (id === 'yatsu' && isYatsuDrawerOpen(document) !== drawerOpen) {
+        drawerOpen = !drawerOpen;
+        if (drawerOpen) controller.suspend();
+        else controller.resume();
+      }
+      showDashboard();
+      if (dashboard && ++ticks % 8 === 0) adapter.onUpdateStyles?.(dashboard.host);
+    } else if (!isChapterLoading(document)) {
+      inactiveSince ||= Date.now();
+      if (Date.now() - inactiveSince >= LEAVE_AFTER_MS) {
+        drawerOpen = false;
+        controller.leaveView();
+        hideDashboard();
+      }
     }
-  }
-  const timer = new TimerEngine();
-  (window as any).__nt_timer_instance__ = timer;
-  (window as any).__nt_tracker_session_active_ms__ = {
-    getTotal: () => timer.getTotal(),
-    setMs: (ms: number) => timer.setMs(ms),
-    pause: (p: boolean) => timer.pause(p),
-    isPaused: () => timer.getIsPaused()
+    controller.tick();
+  };
+  const interval = setInterval(tick, TICK_MS);
+  tick();
+
+  return {
+    key: `ttu:${id}`,
+    changed(navigated) {
+      if (!navigated && dashboard) void applyTheme();
+    },
+    pageReading: () => ({ tracked: true }),
+    consume: () => {},
+    dispose() {
+      clearInterval(interval);
+      clearTimeout(settle);
+      clearTimeout(themeTimer);
+      cancelAnimationFrame(frame);
+      themeObserver.disconnect();
+      teardown(
+        () => controller.dispose(),
+        hideDashboard,
+        removeThemeStyles,
+        ...disposers,
+        () => stabilizer.dispose(),
+        disposeTtuLive,
+        disposeTtuProgressDb,
+        () => setActiveReader(null),
+      );
+    },
   };
 }
 
+function runOverlay(config: () => TrackerConfig): Mode {
+  setActiveReader(null);
+  const overlay = new OverlayController(config);
+  overlay.evaluate();
+  return {
+    key: 'overlay',
+    changed: (navigated) => (navigated ? overlay.evaluate(true) : overlay.update()),
+    pageReading: () => ({ activeMs: overlay.activeMs() }),
+    consume: (ms) => overlay.consume(ms),
+    dispose: () => overlay.dispose(),
+  };
+}
+
+function runNothing(key: 'generic' | 'none'): Mode {
+  setActiveReader(null);
+  return { key, changed: () => {}, pageReading: () => null, consume: () => {}, dispose: () => {} };
+}
 
 export default defineContentScript({
   matches: ['<all_urls>'],
@@ -2050,219 +301,54 @@ export default defineContentScript({
   cssInjectionMode: 'manifest',
 
   async main(ctx) {
-    if (!isRelevantFrame) return;
+    const isTop = window.self === window.top;
+    let config: TrackerConfig = (await configStorage.getValue()) ?? {};
+    // Other frames only matter when they hold a reader.
+    if (ctx.isInvalid || (!isTop && !findReaderByUrl(window.location.href, config))) return;
+    const current = () => config;
 
-    const _unwatches: (() => void)[] = [];
+    const start = (decision: Decision): Mode => {
+      if ('id' in decision) return runReader(decision.id, current);
+      return decision.key === 'overlay' ? runOverlay(current) : runNothing(decision.key);
+    };
+    let mode = start(decide(config, isTop));
+
+    const refresh = (navigated: boolean) => {
+      const next = decide(config, isTop);
+      if (next.key === mode.key) return mode.changed(navigated);
+      mode.dispose();
+      mode = start(next);
+    };
+
+    const onMessage = (message: any, _sender: unknown, sendResponse: (response: unknown) => void) => {
+      if (message?.action === 'SHOW_TOAST') {
+        if (isTop) {
+          const title = String(message.title ?? '');
+          const error = typeof message.error === 'boolean' ? message.error : /fail|error/i.test(title);
+          showToast(title, String(message.message ?? ''), error, message.toastId ? String(message.toastId) : undefined);
+        }
+      } else if (message?.action === 'GET_PAGE_READING') {
+        const reading = mode.pageReading();
+        if (reading) sendResponse({ ...reading, lang: document.documentElement.lang });
+      } else if (message?.action === 'CONSUME_PAGE_READING') {
+        mode.consume(Number(message.ms) || 0);
+      }
+    };
+    browser.runtime.onMessage.addListener(onMessage);
+
+    const unwatch = configStorage.watch((next) => {
+      config = next ?? {};
+      refresh(false);
+    });
+    // The new address is in place only after the event.
+    ctx.addEventListener(window, 'wxt:locationchange', () => ctx.setTimeout(() => refresh(true), 100));
+
+    // An update or reload of the extension orphans this script. WXT notices on the
+    // next tick and the UI is removed, instead of timing what can no longer be saved.
+    ctx.setInterval(() => {}, 5000);
 
     ctx.onInvalidated(() => {
-      // Timers and animation frames
-      if (scrollTimeout) { clearTimeout(scrollTimeout); scrollTimeout = null; }
-      if (_mutationTimeout) { clearTimeout(_mutationTimeout); _mutationTimeout = null; }
-      if ((window as any).ntChronoInterval) { clearInterval((window as any).ntChronoInterval); (window as any).ntChronoInterval = null; }
-      if (_liveRecalcRaf) { cancelAnimationFrame(_liveRecalcRaf); _liveRecalcRaf = 0; }
-      if (_checkInterval) { clearInterval(_checkInterval); _checkInterval = null; }
-
-      // Svelte component
-      if (mountedChronoComponent) { try { unmount(mountedChronoComponent); } catch { /* noop */ } mountedChronoComponent = null; }
-
-      // Mutation observers
-      if (progressObserver) { progressObserver.disconnect(); progressObserver = null; }
-      if (activeMutationObserver) { activeMutationObserver.disconnect(); activeMutationObserver = null; }
-      if (rootObserver) { rootObserver.disconnect(); rootObserver = null; }
-      if (rootStyleObserver) { rootStyleObserver.disconnect(); rootStyleObserver = null; }
-      if (bodyObserver) { bodyObserver.disconnect(); bodyObserver = null; }
-
-      // Event listeners, history patches, and runtime message handler
-      for (const fn of _allUnlisteners) { try { fn(); } catch { /* noop */ } }
-      _allUnlisteners.length = 0;
-
-      // Storage watchers
-      for (const fn of _unwatches) { try { fn(); } catch { /* noop */ } }
-      _unwatches.length = 0;
-
-      // Module-level disposals
-      clearExtractorCache();
-      disposeTtuProgressDb();
-      disposeTtuLive();
-      disposeOverlay();
+      teardown(() => mode.dispose(), unwatch, () => browser.runtime.onMessage.removeListener(onMessage));
     });
-
-    currentConfig = await configStorage.getValue() || {};
-    const cfg = currentConfig;
-
-    const activeThemeCfg = getActiveThemeConfig(cfg);
-    const adapter = getActiveReaderAdapter();
-    // [FIX:ttudb] Start the IndexedDB progress reader on any ttu/fork reader frame
-    // (incl. the Yomiyasu iframe — this main() runs inside it via allFrames). Reads
-    // the frame's own same-origin "books" db; no extra permission needed.
-    if (adapter) initTtuProgressDb(getTTUTitle);
-    // [FIX:ttulive] Read ttu's LIVE exploredCharCount directly (zero-lag, matches
-    // ttu exactly even during fast scroll, works with the progress bar hidden).
-    // Recompute on every page.change so the count never sits an event behind ttu;
-    // coalesce to one animation frame so fast scrolling stays cheap.
-    if (adapter) initTtuLive(() => {
-      if (_liveRecalcRaf) return;
-      _liveRecalcRaf = requestAnimationFrame(() => { _liveRecalcRaf = 0; recalculateChars(true); });
-    });
-    const originalName = adapter ? adapter.name : null;
-    if (adapter && originalName && (originalName.includes('Yatsu') || originalName.includes('YomiYasu'))) {
-      safelySetAdapterName(adapter, 'ッツ Ebook Reader');
-    }
-    await applyActiveTheme(activeThemeCfg);
-    if (adapter && originalName) safelySetAdapterName(adapter, originalName);
-
-    _unwatches.push(configStorage.watch((newCfg) => {
-      if (newCfg) {
-        // Force reset the cached reading view status and elements to prevent 
-        // the chronometer from failing to re-inject after settings/theme changes.
-        invalidateReadingViewCache();
-
-        currentConfig = newCfg;
-        _cachedAutoSave = getReaderConfig(newCfg).autoSave !== false;
-        clearThemeDetectionCache();
-
-        const activeThemeCfg = getActiveThemeConfig(newCfg);
-        const adapter = getActiveReaderAdapter();
-        const originalName = adapter ? adapter.name : null;
-        if (adapter && originalName && (originalName.includes('Yatsu') || originalName.includes('YomiYasu'))) {
-          safelySetAdapterName(adapter, 'ッツ Ebook Reader');
-        }
-
-        applyActiveTheme(activeThemeCfg);
-
-        if (adapter && originalName) safelySetAdapterName(adapter, originalName);
-
-        if (adapter) {
-          const isEnabled = getReaderConfig(newCfg).enabled;
-          if (!isEnabled) {
-            const wrapper = document.getElementById('nt-ttu-chrono-wrapper');
-            if (wrapper) {
-              if (mountedChronoComponent) {
-                unmount(mountedChronoComponent);
-                mountedChronoComponent = null;
-              }
-              wrapper.remove();
-            }
-            if ((window as any).ntChronoInterval) clearInterval((window as any).ntChronoInterval);
-          } else setupTTUChronometer();
-          const wrapper = document.getElementById('nt-ttu-chrono-wrapper');
-          if (wrapper) wrapper.dispatchEvent(new CustomEvent('nt-linker-refresh'));
-        } else {
-          if (isWebsiteOverlaySkipped(newCfg) || newCfg.overlayPosition === 'hidden' || getOverlayDismissed()) {
-            const overlay = overlayController.getOverlayElement();
-            if (overlay) overlay.style.display = 'none';
-            return;
-          }
-          let customColors = undefined;
-          const themeName = getActiveThemeName(newCfg);
-          if (themeName.startsWith('custom_') || themeName.startsWith('custom-') || themeName === 'custom') {
-            const id = themeName.replace('custom_', '').replace('custom-', '');
-            const customTheme = (newCfg.customThemes || []).find((t: any) => t.id === id || t.id === themeName);
-            if (customTheme) customColors = customTheme.colors;
-            else if (newCfg.customColors) customColors = newCfg.customColors;
-          }
-
-          injectThemeStyles(themeName, newCfg.font ?? 'sans', customColors);
-
-          const existingOverlay = overlayController.getOverlayElement();
-          if (existingOverlay) {
-            const overlayPos = newCfg.overlayPosition ?? 'top-right';
-            if (overlayPos !== 'hidden') {
-              existingOverlay.style.setProperty('display', 'flex', 'important');
-              applyOverlayPosition(existingOverlay, overlayPos);
-              injectOverlayCustomOverrides();
-              const pauseBtn = existingOverlay.querySelector('.nt-ctrl[title="Pause / Resume"]') as HTMLButtonElement;
-              if (pauseBtn) updatePauseIconState(pauseBtn, pauseBtn.textContent === '▶');
-              const resetBtn = existingOverlay.querySelector('.nt-ctrl[title="Reset timer"]') as HTMLElement;
-              if (resetBtn) resetBtn.style.setProperty('font-size', '11px', 'important');
-              const closeBtn = existingOverlay.querySelector('.nt-close') as HTMLElement;
-              if (closeBtn) closeBtn.style.setProperty('font-size', '12px', 'important');
-            } else existingOverlay.style.setProperty('display', 'none', 'important');
-          } else overlayController.checkAndRunOverlay(newCfg, { get value() { return isAnalyzingPage; }, set value(v) { isAnalyzingPage = v; } });
-        }
-      }
-    }));
-
-    if (adapter) {
-      startTimeTracker();
-      const readerCfg = getReaderConfig(cfg);
-      if (!readerCfg.enabled) return;
-      setupTTUChronometer();
-
-      _unwatches.push(ttuHistoryStorage.watch(() => {
-        const wrapper = document.getElementById('nt-ttu-chrono-wrapper');
-        if (wrapper) wrapper.dispatchEvent(new CustomEvent('nt-history-refresh'));
-      }));
-
-      _unwatches.push(readingQueueStorage.watch(async (queue: QueuedReadingLog[] | null) => {
-        const currentQueue = queue || [];
-        const rawTitle = getTTUTitle();
-        const parsedRaw = parseTitleWithConfig(rawTitle).query;
-
-        const linkMap = await ttuLinkStorage.getValue() || {};
-        const linkedMedia = linkMap[rawTitle];
-        const targetVolume = linkedMedia ? Math.max(1, Number(linkedMedia.volume || 1)) : Math.max(1, Number(parseTitleWithConfig(rawTitle).volume || 1));
-
-        const existing = currentQueue.find((q: any) => {
-          if (q.originalTitle === rawTitle) return true;
-          const qParsed = parseTitleWithConfig(q.originalTitle || q.contentTitleNative || '');
-          return qParsed.query === parsedRaw && (qParsed.volume || 1) === targetVolume;
-        });
-
-        if (!existing && ttuState.timeMs > 0) {
-          if (hasSyncedThisSession) {
-            // The live session's queue entry was just sent/removed from the popup
-            // or settings. Reset to a fresh paused session via the shared helper,
-            // which syncs the timer/chars through Svelte's reactive event. The old
-            // code reset only a subset of refs and wrote the timer/char text nodes
-            // directly — that detached Svelte's text nodes, so the next session's
-            // timer and char count never updated on screen ("frozen at 0") until a
-            // remount. [FIX]
-            resetReadingSession();
-          }
-        } else if (existing) {
-          let updated = false;
-          const links = { ...linkMap };
-          if (existing.mediaId && existing.mediaId !== 'web-reading') {
-            if (!links[rawTitle] || links[rawTitle].mediaId !== existing.mediaId || links[rawTitle].volume !== existing.volume) {
-              links[rawTitle] = { mediaId: existing.mediaId, volume: existing.volume || 1, mediaData: existing.mediaData as ReadingMediaData };
-              updated = true;
-            }
-          } else if (!existing.mediaId || existing.mediaId === 'web-reading') {
-            if (links[rawTitle]) {
-              const parsedVol = parseTitleWithConfig(rawTitle).volume || 1;
-              if (links[rawTitle].volume === parsedVol) {
-                delete links[rawTitle];
-                updated = true;
-              }
-            }
-          }
-          if (updated) {
-            ttuLinkStorage.setValue(links).then(() => {
-              const wrapper = document.getElementById('nt-ttu-chrono-wrapper');
-              if (wrapper) wrapper.dispatchEvent(new CustomEvent('nt-linker-refresh'));
-            });
-          }
-        }
-      }));
-      return;
-    }
-
-    if (isWebsiteOverlaySkipped(cfg)) return;
-    startTimeTracker();
-    if (cfg.overlayPosition === 'hidden') return;
-    if (window.self !== window.top) return;
-
-    let customColors = undefined;
-    const themeName = getActiveThemeName(cfg);
-    if (themeName.startsWith('custom_') || themeName.startsWith('custom-') || themeName === 'custom') {
-      const id = themeName.replace('custom_', '').replace('custom-', '');
-      const customTheme = (cfg.customThemes || []).find((t: any) => t.id === id || t.id === themeName);
-      if (customTheme) customColors = customTheme.colors;
-      else if (cfg.customColors) customColors = cfg.customColors;
-    }
-
-    injectThemeStyles(themeName, cfg.font ?? 'sans', customColors);
-    overlayController.checkAndRunOverlay(cfg, { get value() { return isAnalyzingPage; }, set value(v) { isAnalyzingPage = v; } });
   },
 });

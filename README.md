@@ -28,8 +28,9 @@ NihongoAutoTracker
 ## Table of Contents
 * [Features](#-features)
   * [Queue System](#queue-system)
-  * [Advanced Video Tracking](#advanced-video-tracking)
-  * [Reading & Context Menu Logging](#reading--context-menu-logging)
+  * [Video Tracking](#video-tracking)
+  * [Supported Readers](#supported-readers)
+  * [Reading Timer & Context Menu](#reading-timer--context-menu)
   * [Configurable & Customizable](#configurable--customizable)
 * [Installation](#-installation)
   * [Firefox](#firefox)
@@ -48,10 +49,11 @@ NihongoAutoTracker
 Logs are stored in a local queue, giving you complete control over your data before it hits the server. There are various options to automate the process.
 
 * **Session Management:** Group multiple short sessions of the same media together.
-* **Manual Overrides:** Edit time, character counts, dates, volume, and title before hitting "Send".
-* **Smart Matching:** Search and match your reading material (Light Novels) to ensure accurate logging to NihongoTracker. A green checkmark appears when matched.
+* **Manual Overrides:** Edit time, character counts, dates, volume, and title before hitting "Send". Removed or cleared entries can be undone.
+* **Safe Sending:** A log that fails to send stays in the queue with the reason and can be retried. Automatic sends retry after network problems, and each log carries an idempotency key, so a repeat never creates a duplicate.
+* **Smart Matching:** Search and match light novels, manga, and anime to ensure accurate logging to NihongoTracker. A green checkmark appears when matched.
 * **End-of-Day Sync:** Optionally set the extension to automatically flush your queue and send everything right before midnight.
-* **Stats Dashboard:** View a quick summary of your Japanese learning stats (the complete set of stats remains in the main NihongoTracker dashboard).
+* **Stats Dashboard:** A summary of your Japanese learning stats with an optional daily goal (the complete set of stats remains in the main NihongoTracker dashboard).
 * **Stremio & Trakt Integration:** Sync your anime or movie watched history from Stremio to NihongoTracker automatically using Trakt.
 
 <p align="center">
@@ -67,12 +69,13 @@ Logs are stored in a local queue, giving you complete control over your data bef
   </table>
 </p>
 
-### Advanced Video Tracking
-Never forget to log a video again. The extension integrates smoothly into your viewing experience without cluttering the screen.
+### Video Tracking
+Never forget to log a YouTube video again. The extension integrates into your viewing experience without cluttering the screen.
 
-* **In-Player Badge:** Injects a sleek, non-intrusive tracking badge directly into the player to monitor current and total session time.
+* **In-Player Badge:** A small badge in the player shows the current and total session time. When a video is not being counted (not Japanese, music, foreign subtitles, blocked channel) it says why, and you can choose to always or never track that channel.
+* **Smart Auto-Logging:** Optionally set thresholds (e.g., 95% completion or 30 minutes watched) to send videos automatically. A video that reaches one is sent once, with the full watched time, when you finish or leave it.
+* **Manual Logging:** Log the watched time or the full video from the badge. Choose whether playback speed counts (video time or real time).
 * **Quick Context Menu:** Right-click any YouTube video or link to log it instantly to NihongoTracker without opening a single menu.
-* **Smart Auto-Logging:** Optionally set thresholds (e.g., 95% completion or 30 minutes watched) to log content automatically in the background without sending it to the queue.
 
 <p align="center">
  <img width="800" alt="YouTube Tracking Badge" src="https://github.com/user-attachments/assets/e58e8de0-f7c7-449e-ac5a-f0b197d2ccc9" />
@@ -84,14 +87,29 @@ Never forget to log a video again. The extension integrates smoothly into your v
   <img width="400" alt="Playlist Logger Selector" src="https://github.com/user-attachments/assets/7229d5e0-0114-49d7-a136-e5869f221dab" />
 </p>
 
-### Reading & Context Menu Logging
-Track your reading progress actively and seamlessly sync with popular web readers. 
+### Supported Readers
+The reader dashboard times your session, counts the characters you read (paging back and forth does not count them twice), pauses when you are idle, and queues or sends the session.
 
-* **Reader Integrated Dashboard:** Seamlessly syncs your reading sessions from Ttu Reader, Yatsu Reader, and Yomiyasu Reader in the background.
-* **Fully Compatible with Jiten & Whisruns:** Integrates perfectly with Jiten dictionary and ttu/yatsu whispersync tools, maintaining layout styling and dynamic icon positioning.
-* **Cohesive Design:** Match the visual appearance of your dashboard and popup directly to your reader's design for a unified workspace.
-* **Compact Timer Overlay:** A sleek, draggable overlay tracks your active reading time on non-reader websites (e.g. Wikipedia, Asahi Shinbun). Can be customized.
-* **Integrated Matching Logic:** Match your reading material inside the reader before sending it to the queue, ensuring every send is correctly matched.
+| Reader | Where | Logged as |
+| --- | --- | --- |
+| ッツ Ebook Reader (ttsu) | `reader.ttsu.app` or your own copy | Light novel |
+| Yatsu Reader | `app.yatsu.moe` | Light novel |
+| YomiYasu | your own server | Light novel; its manga reader as manga |
+| Mokuro reader | `reader.mokuro.app` or your own copy | Manga |
+| Mokuro HTML volumes | local files or your server | Manga |
+| Syosetu (Shōsetsuka ni Narō) | `ncode.syosetu.com`, `novel18.syosetu.com` | Reading |
+| Kakuyomu | `kakuyomu.jp` | Reading |
+| Aozora Bunko | `www.aozora.gr.jp` | Reading |
+| Satori Reader | `www.satorireader.com` | Reading |
+| Pixiv novels | `www.pixiv.net` | Reading |
+
+A linked book is logged under its media type on NihongoTracker.
+
+* **Self-hosted readers:** open the popup on your reader and choose "Enable reader tracking here", or add its address in the Readers settings.
+* **Local mokuro files** need file access: "Allow access to file URLs" in Chrome, or "Access local files on your computer" in Firefox 153 and later.
+* **History:** for a linked book, the dashboard shows your NihongoTracker logs, including characters per hour.
+* **Direct Send:** an optional button that sends the current session straight to NihongoTracker.
+* **Fits your reader:** works alongside Jiten and the ttu/Yatsu whispersync tools, and can match the reader's colours.
 
 <p align="center">
   <table>
@@ -106,7 +124,10 @@ Track your reading progress actively and seamlessly sync with popular web reader
   </table>
 </p>
 
-* **Text Context Menu:** Highlight Japanese text on any webpage, right-click, and log it instantly. The extension calculates character counts and reading time automatically.
+### Reading Timer & Context Menu
+* **Compact Timer Overlay:** A draggable timer tracks active reading time on other Japanese pages (e.g. Wikipedia, Asahi Shimbun) and pauses when you are idle. It stays off non-Japanese pages: about 390 sites (search, mail, social, video, shopping, banking, programming, news in other languages, Chinese and Korean sites) are blocked by default, and every entry can be switched back on.
+* **Per-Site Control:** Set the current site to Auto, Always, or Never from the popup, or choose "Never on this site" on the timer itself.
+* **Text Context Menu:** Highlight Japanese text on any webpage, right-click, and log it instantly. The extension counts the characters and takes the time from the timer, or estimates it from your reading speed.
 
 <p align="center">
   <img width="600" alt="Context menu logging showing 'Log to NihongoTracker" src="https://github.com/user-attachments/assets/922896fc-2cb3-4599-acae-b1c09ce0ac4c" />
@@ -114,9 +135,9 @@ Track your reading progress actively and seamlessly sync with popular web reader
 
 ### Configurable & Customizable
 * **Theme Management:** Choose from multiple pre-built themes, or create, import, and share your own custom designs.
-* **Site Filters:** Maintain Allow/Skip lists for the reading overlay to control exactly where tracking occurs.
-* **Flexible Logic:** Toggle time tracking, switch between auto and manual modes, and set playlist-specific Japanese content filters.
-* **Togglable Options:** Various options to personalize your viewing and reading experience.
+* **Site Filters:** Your own always/never lists on top of the built-in ones.
+* **Backup & Restore:** Export settings, site lists, themes, and rules to a file. Your API key, Trakt secret and tokens are never included.
+* **Flexible Logic:** Toggle time tracking, switch between auto and manual modes, set the idle pause and reading speed, and set playlist-specific Japanese content filters.
 * **Regex Engine:** Define custom regex rules for control over automatic title and volume detection.
 
 ---
@@ -124,7 +145,7 @@ Track your reading progress actively and seamlessly sync with popular web reader
 ## 📦 Installation
 
 ### Firefox
-Get the official extension directly from the [Firefox Add-ons Store](https://addons.mozilla.org/en-US/firefox/addon/nihongoautotracker/).
+Get the official extension directly from the [Firefox Add-ons Store](https://addons.mozilla.org/en-US/firefox/addon/nihongoautotracker/). Firefox 140 or later is required.
 
 ### Chrome (Manual Installation)
 The Chrome Web Store version is **coming soon**. In the meantime, you can install the production build manually:
@@ -139,7 +160,7 @@ The Chrome Web Store version is **coming soon**. In the meantime, you can instal
 
 ## 🛠️ Development Setup
 
-If you want to contribute or build the project from source, ensure you have [pnpm](https://pnpm.io/) installed.
+If you want to contribute or build the project from source, you need Node.js 22.13 or later (CI uses Node 24) and [pnpm](https://pnpm.io/) 9, the version CI uses.
 
 1. Clone this repository:
    ```bash
@@ -152,12 +173,16 @@ If you want to contribute or build the project from source, ensure you have [pnp
    pnpm install
    ```
 
-3. Start the development server:
+3. Optionally, copy `.env.example` to `.env` and fill it in.
+
+4. Start the development server:
    ```bash
    pnpm dev
    ```
 
 > **Note:** WXT will automatically open a custom browser instance with the extension pre-loaded for hot-reloading.
+
+Before committing, run `pnpm compile` (type check) and `pnpm test`.
 
 ---
 
@@ -183,10 +208,8 @@ To learn how to trigger a new deployment, automatically sync this description to
 
 ## 🔒 Privacy Policy
 
-NihongoAutoTracker is designed with a strict focus on user privacy:
-
 * No analytical tracking, ads, or telemetry software are bundled with this extension.
-* Your logging history, preferences, and API keys reside completely locally in your browser storage.
+* Your queue, history, settings, and API keys are stored in your browser. Data leaves it only for what you log and the lookups that need it.
 
 For detailed information on data processing, please view the full [Privacy Policy](PRIVACY.md).
 
@@ -194,6 +217,6 @@ For detailed information on data processing, please view the full [Privacy Polic
 
 ## ⚖️ Attribution & License
 
-This extension interacts with [NihongoTracker](https://nihongotracker.com). All data retrieved from the site is licensed under **CC BY-NC-SA 4.0**.
+This extension interacts with [NihongoTracker](https://nihongotracker.app). All data retrieved from the site is licensed under **CC BY-NC-SA 4.0**.
 
 This is an independent project and is not affiliated with or endorsed by NihongoTracker. Consistent with the source license, this extension is strictly **NonCommercial**.

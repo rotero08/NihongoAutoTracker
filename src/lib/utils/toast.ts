@@ -2,9 +2,16 @@
  * ── Toast Notifications Manager ──────────────────────────────────────────────
  * Renders in-page toast indicators. Safe fallback structures protect against
  * restricted tab security constraints and ungranted cross-origin page hosts.
+ *
+ * The background never renders (Firefox's background page has a document that
+ * nobody sees): it sends SHOW_TOAST to a tab, or shows a native notification.
  */
 
 import { browser } from 'wxt/browser';
+import { newId } from './ids';
+
+/** Ids of the toasts already shown here, so a relayed one appears once. */
+const seenToasts = new Set<string>();
 
 const activeToasts: Record<string, {
   toast: HTMLDivElement;
@@ -130,9 +137,14 @@ function normalizeToast(title: string, msg: string, err = false): { normTitle: s
   return { normTitle, normMessage, isError };
 }
 
-export function showToast(title: string, msg: string, err = false): void {
+export function showToast(title: string, msg: string, err = false, toastId?: string): void {
   if (typeof document === 'undefined') return;
   if (window.self !== window.top) return;
+  if (toastId) {
+    if (seenToasts.has(toastId)) return;
+    seenToasts.add(toastId);
+    if (seenToasts.size > 100) seenToasts.delete(seenToasts.values().next().value!);
+  }
 
   const normalized = normalizeToast(title, msg, err);
   const normTitle = normalized.normTitle;
@@ -318,12 +330,23 @@ function showNativeNotification(title: string, message: string): void {
   }
 }
 
-export function notify(title: string, message: string): void {
+/** The background sets this before anything else runs there. */
+const inBackground = () => !!(globalThis as { __NAT_QUEUE_HOST__?: unknown }).__NAT_QUEUE_HOST__;
+
+/**
+ * Tell the user something, wherever this runs: inline on pages, in a tab's
+ * toast from the popup, the background or a frame.
+ *
+ * @param options.tabId - From the background: the tab to show it in (else the active one)
+ */
+export function notify(title: string, message: string, options: { tabId?: number } = {}): void {
   try {
-    const normalized = normalizeToast(title, message);
-    const normTitle = normalized.normTitle;
-    const normMessage = normalized.normMessage;
-    const isError = normalized.isError;
+    const { normTitle, normMessage, isError } = normalizeToast(title, message);
+
+    if (inBackground()) {
+      void toastInTab(normTitle, normMessage, isError, options.tabId);
+      return;
+    }
 
     const hasDocument = typeof document !== 'undefined';
     const isExtensionPage = typeof window !== 'undefined' &&
@@ -332,96 +355,51 @@ export function notify(title: string, message: string): void {
     // The popup is a transient surface — a toast shown there is gone the instant the
     // popup closes. Route popup toasts to the active web tab's bottom-right corner
     // instead, and only fall back to showing inside the popup itself when the active
-    // tab is a restricted page that can't host an injected toast. [FIX]
-    const isPopup = hasDocument && isExtensionPage &&
-      window.location.pathname.includes('popup');
-    if (isPopup) {
-      relayToastToActiveTab(normTitle, normMessage, isError, () => showToast(normTitle, normMessage, isError));
+    // tab cannot show one. [FIX]
+    if (hasDocument && isExtensionPage && window.location.pathname.includes('popup')) {
+      void toastInTab(normTitle, normMessage, isError, undefined, () => showToast(normTitle, normMessage, isError));
       return;
     }
 
-    // Other extension pages (settings/options) and content scripts show inline.
-    if (hasDocument) {
+    // Other extension pages and the top frame of web pages show it inline; a frame asks the background.
+    if (hasDocument && (isExtensionPage || window.self === window.top)) {
       showToast(normTitle, normMessage, isError);
+      return;
     }
-
-    // The background has no document of its own — relay to the active tab.
-    const isBackground = !hasDocument || !isExtensionPage;
-    if (isBackground) {
-      relayToastToActiveTab(normTitle, normMessage, isError);
-    }
+    browser.runtime.sendMessage({ action: 'NOTIFY', title: normTitle, message: normMessage }).catch(() => null);
   } catch (_err) {
     // Fail silently
   }
 }
 
 /**
- * Relay a toast to the active web tab (bottom-right corner). When the active tab
- * cannot host an injected toast (no tab, a restricted page, or delivery failure)
- * the `onUndeliverable` fallback runs instead — a native OS notification for the
- * background, or showing the toast inside the popup when called from the popup.
+ * Show a toast in the top frame of a tab (the active one by default). When no
+ * tab can (none, or a restricted page), `onUndeliverable` runs instead: by
+ * default a native notification.
  */
-function relayToastToActiveTab(
+export async function toastInTab(
   title: string,
   message: string,
   isError: boolean,
+  tabId?: number,
   onUndeliverable: () => void = () => showNativeNotification(title, message),
-) {
-  if (typeof browser === 'undefined' || !browser.tabs || !browser.tabs.query) {
-    if (typeof browser !== 'undefined' && browser.runtime?.sendMessage) {
-      browser.runtime.sendMessage({ action: 'NOTIFY', title, message }).catch(() => null);
-    } else {
-      onUndeliverable();
+): Promise<void> {
+  try {
+    let target = tabId;
+    if (target === undefined) {
+      const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+      target = tab?.id;
     }
-    return;
-  }
-
-  browser.tabs.query({ active: true, currentWindow: true })
-    .then((tabs) => {
-      const tab = tabs[0];
-      if (!tab?.id) {
-        onUndeliverable();
-        return;
-      }
-      const url = tab.url || "";
-
-      const isRestricted =
-        url.startsWith('chrome://') ||
-        url.startsWith('about:') ||
-        url.startsWith('edge://') ||
-        url.startsWith('chrome-extension://') ||
-        url.startsWith('moz-extension://') ||
-        url.startsWith('https://chromewebstore.google.com/') ||
-        url.startsWith('https://chrome.google.com/webstore') ||
-        url.startsWith('https://addons.mozilla.org/');
-
-      if (isRestricted) {
-        onUndeliverable();
-        return;
-      }
-
-      // Safe permissive programmatic fallback dispatch sequence
-      if (browser.scripting && browser.scripting.executeScript) {
-        browser.scripting.executeScript({
-          target: { tabId: tab.id },
-          func: showToast,
-          args: [title, message, isError]
-        }).catch(() => {
-          if (tab.id) {
-            browser.tabs.sendMessage(tab.id, { action: 'SHOW_TOAST', title, message, isError })
-              .catch(() => {
-                onUndeliverable();
-              });
-          }
-        });
-      } else {
-        browser.tabs.sendMessage(tab.id, { action: 'SHOW_TOAST', title, message, isError })
-          .catch(() => {
-            onUndeliverable();
-          });
-      }
-    })
-    .catch(() => {
+    if (target === undefined) {
       onUndeliverable();
-    });
+      return;
+    }
+    await browser.tabs.sendMessage(
+      target,
+      { action: 'SHOW_TOAST', toastId: newId(), title, message, error: isError },
+      { frameId: 0 },
+    );
+  } catch {
+    onUndeliverable();
+  }
 }

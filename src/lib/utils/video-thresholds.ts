@@ -64,31 +64,34 @@ export function isAutoSendEnabled(cfg: TrackerConfig): boolean {
 }
 
 /**
- * @param watchedSecs - Seconds actually watched in the current session
+ * @param watchedSecs - Seconds that count as logged time in the current session
  * @param durationSecs - `video.duration` (may be NaN before metadata, Infinity for live)
  * @param live.minutes - Minutes required when a percentage is meaningless (live streams)
+ * @param positionSecs - Seconds of the video played; differs from the logged time when
+ *   logging real time at another playback speed. Percentages are measured on it.
  */
 export function hasReachedThreshold(
   threshold: WatchThreshold,
   watchedSecs: number,
   durationSecs: number,
   live: { isLive: boolean; minutes: number },
+  positionSecs: number = watchedSecs,
 ): boolean {
   if (live.isLive || durationSecs === Infinity) {
     const requiredMinutes = threshold.type === 'percent' ? live.minutes : threshold.value;
     return watchedSecs / 60 >= requiredMinutes;
   }
 
+  const finite = Number.isFinite(durationSecs) && durationSecs > 0;
+  // Watched time is counted in whole seconds, so a literal 100% of a
+  // fractional duration could never be met; allow for that rounding.
+  const almostAll = finite ? Math.max(1, Math.floor(durationSecs) - 1) : Infinity;
+
   if (threshold.type === 'percent') {
-    if (!Number.isFinite(durationSecs) || durationSecs <= 0) return false;
-    // Watched time is counted in whole seconds, so a literal 100% of a
-    // fractional duration could never be met; allow for that rounding.
-    const requiredSecs = Math.min(
-      (durationSecs * threshold.value) / 100,
-      Math.max(1, Math.floor(durationSecs) - 1),
-    );
-    return watchedSecs >= requiredSecs;
+    if (!finite) return false;
+    return positionSecs >= Math.min((durationSecs * threshold.value) / 100, almostAll);
   }
 
-  return watchedSecs / 60 >= threshold.value;
+  // A video shorter than the time threshold counts once it was watched through.
+  return watchedSecs / 60 >= threshold.value || positionSecs >= almostAll;
 }

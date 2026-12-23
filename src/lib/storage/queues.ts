@@ -93,8 +93,11 @@ interface QueueStorageItem<T> {
  * fan out to every open tab, the popup and the background worker.
  */
 function createQueueUpdater<T>(item: QueueStorageItem<T>, label: string) {
-  return (modifier: QueueModifier<T>): Promise<T[]> =>
-    executeQueueTransaction(async () => {
+  return (modifier: QueueModifier<T>): Promise<T[]> => {
+    if (import.meta.env.DEV && !(globalThis as { __NAT_QUEUE_HOST__?: unknown }).__NAT_QUEUE_HOST__) {
+      console.warn(`[NAT DEV - Queue] ${label} queue written outside the background; use bg() (lib/messaging).`);
+    }
+    return executeQueueTransaction(async () => {
       try {
         const current = await item.getValue();
         const before = JSON.stringify(current);
@@ -115,6 +118,7 @@ function createQueueUpdater<T>(item: QueueStorageItem<T>, label: string) {
         throw err;
       }
     });
+  };
 }
 
 /** Atomically updates the video queue in local storage. */

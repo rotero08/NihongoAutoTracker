@@ -17,36 +17,49 @@
   import { toLocalDT } from "@/lib/utils/time";
   import SearchDropdown from "@/components/popup/SearchDropdown.svelte";
   import MediaTypeSelect from "@/components/common/MediaTypeSelect.svelte";
+  import SendFailure from "@/components/common/SendFailure.svelte";
+  import { cancelEdit, editable } from "@/components/common/editable";
+  import { bg } from "@/lib/messaging/client";
   import { storage } from "wxt/utils/storage";
   import { onMount, onDestroy } from "svelte";
   import { configStorage } from "@/lib/storage/config";
   import { addDebugLog } from "@/lib/storage/debug";
   import { SESS_CLOSED_PREFIX } from "@/lib/constants";
   import type { WatchLogType } from "@/lib/types";
+  import {
+    isCount,
+    canMoveToYesterday,
+    parseDateInput,
+    readingKindLabel,
+    readingLogType,
+    retryTargets,
+    sendView,
+    toCount,
+    yesterdayAt,
+  } from "@/lib/ui/queue-view";
   import { getLogTypeLabel, normalizeLogType, toSearchType } from "@/lib/utils/media-type";
   import {
     buildMatchFields,
     changeStremioLogType,
     editQueueSession,
-    ensureVideoMediaData,
     getQueueItemSource,
     getQueueItemTitle,
     handleUnlink as unlinkQueueMedia,
     isQueueItemLinked,
-    markStremioProcessed,
     persistField,
     persistFields,
     removeQueueItem,
     removeSessionFromQueue,
     sendSessionFromQueue,
     submitQueueItem,
-    toIsoDate,
     type QueueType,
   } from "@/lib/utils/queue-actions";
 
   interface Props {
     item: any;
     type: QueueType;
+    /** "Send all" is running. */
+    locked?: boolean;
     onStatus: (msg: string, err?: boolean) => void;
     onConfirm: (
       title: string,
@@ -54,9 +67,12 @@
       warnKey?: string,
     ) => Promise<boolean>;
     onRefresh: () => void;
+    onUndoable: (token: string | undefined, label: string) => void;
   }
 
-  let { item, type, onStatus, onConfirm, onRefresh }: Props = $props();
+  let { item, type, locked = false, onStatus, onConfirm, onRefresh, onUndoable }: Props = $props();
+
+  const QUEUE_STORES = { video: videoQueueStorage, reading: readingQueueStorage, stremio: stremioQueueStorage };
 
   const isRead = $derived(type === "reading");
   const isStremio = $derived(type === "stremio");
@@ -65,17 +81,20 @@
   let isUnlinkHovered = $state(false);
   let searchDropdown = $state<SearchDropdown | undefined>(undefined);
   let titleInputEl = $state<HTMLInputElement | undefined>(undefined);
+  let searchOpen = $state(false);
+  let activeResultId = $state<string | undefined>(undefined);
 
   /* ── State for Title & Inline Volume Input ────────────────────── */
   let titleValue = $state("");
+  /** The title field has the focus, so an update must not overwrite what is typed. */
+  let editingTitle = false;
   $effect(() => {
-    titleValue = getQueueItemTitle(item, type);
+    const title = getQueueItemTitle(item, type);
+    if (!editingTitle) titleValue = title;
   });
 
   let volumeVal = $derived(Math.max(1, Number(item.volume || 1)));
   let isEditingVol = $state(false);
-  let volInputValue = $state(1);
-  let volEditStart = $state(1);
 
   /* ── Derived display values ──────────────────────────────────── */
   const displayMins = $derived(
@@ -102,11 +121,18 @@
   );
 
   const isLinked = $derived(isQueueItemLinked(item, type));
+  /* A matched title is the catalogue's: typing in it only searches for another match. */
+  const titleIsSearch = $derived(isSearchable && isLinked);
   const source = $derived(getQueueItemSource(item, type));
   /** Videos are keyed by their URL, which is of no use as text but makes a good link. */
   const videoUrl = $derived(
     type === "video" && /^https?:\/\//.test(item.contentTitleEnglish || "") ? item.contentTitleEnglish : "",
   );
+
+  const send = $derived(sendView(item.send));
+  const busy = $derived(sending || send.busy);
+  const frozen = $derived(busy || locked);
+  const sendsWhenFinished = $derived(sessions.some((s: any) => s.autoSend));
 
   let isSessionsOpen = $state(true);
 
@@ -117,7 +143,6 @@
 
   onDestroy(() => {
     clearTimeout(debounceTimer);
-    clearTimeout(blurTimeout);
   });
 
   async function toggleSessionsOpen() {
@@ -134,7 +159,50 @@
     node.select();
   }
 
-  /* ── Editing Handlers ────────────────────────────────────────── */
+  /* ── Saving ──────────────────────────────────────────────────── */
+
+  /* Changes are sent one after another, so a send never overtakes an edit. */
+  let saving: Promise<unknown> = Promise.resolve();
+
+  function save<T>(task: () => Promise<T>): Promise<T> {
+    const run = saving.then(task);
+    saving = run.catch(() => {});
+    return run;
+  }
+
+  const report = (err: unknown) => onStatus(`⚠ ${err instanceof Error ? err.message : err}`, true);
+
+  const readItem = async (): Promise<any> => (await QUEUE_STORES[type].getValue()).find((x: any) => x.id === item.id);
+
+  const countField = (field: string, min: number, stored: (n: number) => number = (n) => n) => ({
+    accept: (value: string) => isCount(value, min),
+    commit: (value: string) => save(() => persistField(item.id, type, field, stored(toCount(value)), onRefresh)),
+    onError: report,
+  });
+
+  /** Add to a total as stored, so a value typed just before the click counts. */
+  function step(field: "chars" | "time" | "episodes", delta: number, min: number) {
+    save(async () => {
+      const current = await readItem();
+      if (!current) return;
+      const inMinutes = field === "time" && isRead;
+      const shown = inMinutes ? Math.round((current.time || 0) / 60) : Number(current[field] || 0);
+      const next = Math.max(min, shown + delta);
+      await persistField(item.id, type, field, inMinutes ? next * 60 : next, onRefresh);
+    }).catch(report);
+  }
+
+  const dateField = {
+    accept: (value: string) => parseDateInput(value) !== null,
+    commit: (value: string) => save(() => persistField(item.id, type, "date", parseDateInput(value), onRefresh)),
+    onError: report,
+  };
+
+  function setYesterday() {
+    save(() => persistField(item.id, type, "date", yesterdayAt(defaultDateStr), onRefresh)).catch(report);
+  }
+
+  /* ── Title and matching ──────────────────────────────────────── */
   let debounceTimer: any;
 
   function handleTitleInput(e: Event) {
@@ -151,91 +219,47 @@
     }
   }
 
-  let blurTimeout: any;
-  function handleBlur() {
-    blurTimeout = setTimeout(() => {
-      searchDropdown?.close();
-    }, 10);
-  }
-
-  function handleFocus() {
-    clearTimeout(blurTimeout);
+  function handleTitleFocus() {
+    editingTitle = true;
     if (isSearchable && titleValue.trim().length >= 2) {
       searchDropdown?.search(titleValue.trim());
     }
   }
 
-  function rememberEditableStart(e: FocusEvent) {
-    const input = e.currentTarget as HTMLInputElement;
-    input.dataset.editStart = input.value;
-    input.dataset.committed = "false";
-    input.dataset.isMatching = "false";
-  }
-
-  function handleEditableKeydown(e: KeyboardEvent) {
-    const input = e.currentTarget as HTMLInputElement;
-    if (e.key === "Enter") {
-      e.preventDefault();
-      e.stopPropagation();
-      input.dataset.committed = "true";
-      input.blur();
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      input.dataset.committed = "false";
-      revertInput(input);
-      input.blur();
-    }
-  }
-
-  function revertInput(input: HTMLInputElement) {
-    const startVal = input.dataset.editStart ?? input.defaultValue;
-    input.value = startVal;
-    if (input.classList.contains("qi-desc")) {
-      titleValue = startVal;
-      searchDropdown?.close();
-    }
-  }
-
-  function handleEditableBlur(e: FocusEvent, field: string, saveFn: (val: any) => void) {
-    const input = e.currentTarget as HTMLInputElement;
-
+  function handleTitleDone(saved: boolean) {
+    editingTitle = false;
+    clearTimeout(debounceTimer);
     searchDropdown?.close();
-
-    if (input.dataset.isMatching === "true") {
-      saveFn(input.value);
-      return;
-    }
-
-    if (isLinked && (field === "description" || field === "contentTitleNative")) {
-      input.dataset.committed = "false";
-      revertInput(input);
-      return;
-    }
-
-    if (input.dataset.committed === "true") {
-      saveFn(input.value);
-    } else {
-      revertInput(input);
-    }
+    if (!saved) titleValue = getQueueItemTitle(item, type);
   }
 
   async function handleSearchSelect(result: MediaSearchResult) {
     const fields = buildMatchFields(item, type, result);
-    titleValue = fields.description;
 
     if (isRead) {
       const { volume: parsedVolume } = parseTitleForUI(fields.description);
       fields.volume = Math.max(1, item.volume || parsedVolume || 1);
     }
 
-    await persistFields(item.id, type, fields, onRefresh);
-    searchDropdown?.close();
+    cancelEdit(titleInputEl);
+    titleInputEl?.blur();
+    titleValue = fields.description;
+    try {
+      await save(() => persistFields(item.id, type, fields, onRefresh));
+    } catch (err) {
+      titleValue = getQueueItemTitle(item, type);
+      report(err);
+    }
   }
 
   /** Switch what a Stremio item is logged as, then search the matching catalogue. */
   async function handleLogTypeChange(next: WatchLogType) {
-    await changeStremioLogType(item, next, onRefresh);
+    try {
+      await save(() => changeStremioLogType(item, next, onRefresh));
+    } catch (err) {
+      report(err);
+      return;
+    }
     titleInputEl?.focus();
     if (titleValue.trim().length >= 2) {
       searchDropdown?.search(titleValue.trim(), toSearchType(next));
@@ -248,68 +272,18 @@
     await unlinkQueueMedia(item.id, type, onRefresh, onStatus);
   }
 
-  /* Volume editing */
-  function startEditVolume() {
-    volInputValue = volumeVal;
-    volEditStart = volumeVal;
-    isEditingVol = true;
-  }
-
-  async function commitVolume() {
-    const nextVal = Math.max(1, Number(volInputValue) || 1);
-    isEditingVol = false;
-    await persistField(item.id, type, "volume", nextVal, onRefresh);
-  }
-
-  function handleVolumeKey(e: KeyboardEvent) {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      commitVolume();
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      volInputValue = volEditStart;
-      isEditingVol = false;
-    }
-  }
-
-  /* Characters spin navigation */
-  async function adjustChars(amt: number) {
-    const current = Number(item.chars || 0);
-    const sessions = item.sessions ?? [];
-    const sumChars = sessions.reduce(
-      (a: number, b: any) => a + (b.chars || 0),
-      0,
-    );
-    const nextVal = Math.max(sumChars, current + amt);
-    await persistField(item.id, type, "chars", nextVal, onRefresh);
-  }
-
-  /* Minutes spin navigation */
-  async function adjustMins(amt: number) {
-    const current = displayMins;
-    const sumSecs = sessions.reduce(
-      (a: number, b: any) => a + (b.secs || 0),
-      0,
-    );
-    const sumMins = Math.max(1, Math.round(sumSecs / 60));
-    const nextVal = Math.max(sumMins, current + amt);
-    await persistField(item.id, type, "time", isRead ? nextVal * 60 : nextVal, onRefresh);
-  }
-
-  function adjustEpisodes(delta: number) {
-    return persistField(item.id, type, "episodes", Math.max(1, Number(item.episodes || 1) + delta), onRefresh);
-  }
-
-  /* Date editing */
-  async function handleDateChange(e: Event) {
-    const iso = toIsoDate((e.target as HTMLInputElement).value);
-    if (iso) await persistField(item.id, type, "date", iso, onRefresh);
-  }
-
   /* Session editing */
-  function handleSessionChange(sessionIdx: number, field: "chars" | "mins" | "date", val: any) {
-    return editQueueSession(item.id, type, sessionIdx, field, val, onRefresh);
-  }
+  const sessionField = (index: number, field: "chars" | "mins", min: number) => ({
+    accept: (value: string) => isCount(value, min),
+    commit: (value: string) => save(() => editQueueSession(item.id, type, index, field, value, onRefresh)),
+    onError: report,
+  });
+
+  const sessionDateField = (index: number) => ({
+    accept: (value: string) => parseDateInput(value) !== null,
+    commit: (value: string) => save(() => editQueueSession(item.id, type, index, "date", parseDateInput(value), onRefresh)),
+    onError: report,
+  });
 
   async function handleRemoveSession(sessionId: string) {
     const ok = await onConfirm(
@@ -318,66 +292,20 @@
     );
     if (!ok) return;
 
-    await removeSessionFromQueue(item.id, sessionId, type, onRefresh);
-    onStatus("✓ Session removed");
-  }
-
-  async function handleSendSession(sessionIdx: number) {
-    sending = true;
     try {
-      await sendSessionFromQueue(item, sessionIdx, type, onRefresh, onStatus);
-    } finally {
-      sending = false;
-    }
-  }
-
-  function handleSessionLocalBlur(e: FocusEvent, sessionIdx: number, field: "chars" | "mins") {
-    const input = e.currentTarget as HTMLInputElement;
-    if (input.dataset.committed === "true") {
-      handleSessionChange(sessionIdx, field, input.value);
-    } else {
-      input.value = input.dataset.editStart ?? input.defaultValue;
+      onUndoable(await removeSessionFromQueue(item.id, sessionId, type, onRefresh), "Session removed");
+    } catch (err) {
+      report(err);
     }
   }
 
   /* ── Log Send / Delete Actions ──────────────────────────────── */
-  async function handleSend() {
+  async function whileSending(task: () => Promise<void>) {
+    if (frozen) return;
     sending = true;
     try {
-      // Send what is stored, not the copy this card was rendered from.
-      const qStorage = isRead ? readingQueueStorage : isStremio ? stremioQueueStorage : videoQueueStorage;
-      let current = (await qStorage.getValue()).find((x: any) => x.id === item.id) as any;
-      if (!current) return;
-
-      if (isRead && !isQueueItemLinked(current, type)) {
-        const cfg = (await configStorage.getValue()) as any;
-        if (cfg.warnUnmatched !== false) {
-          const ok = await onConfirm(
-            "Unmatched Media Warning",
-            "This reading log is not linked to any AniList entry and will be logged as unmatched. Are you sure you want to proceed?",
-            "warnUnmatched",
-          );
-          if (!ok) return;
-        }
-      }
-
-      if (type === "video") {
-        try {
-          current = { ...current, mediaData: await ensureVideoMediaData(current) };
-        } catch (err) {
-          // Channel artwork is optional; the log is still valid without it.
-          await addDebugLog("WARN", "SettingsQueueItem", "Could not resolve channel metadata before sending", err);
-        }
-      }
-
-      const result = await submitQueueItem(current, type);
-      onRefresh();
-      if (!result.ok) {
-        onStatus(
-          result.status ? `⚠ Failed [${result.status}]: ${result.error}` : `⚠ Failed: ${result.error}`,
-          true,
-        );
-      }
+      await saving;
+      await task();
     } catch (e: any) {
       onStatus(`⚠ Error: ${e.message || e}`, true);
       await addDebugLog(
@@ -391,18 +319,64 @@
     }
   }
 
+  function handleSendSession(sessionIdx: number) {
+    return whileSending(() => sendSessionFromQueue(item, sessionIdx, type, onRefresh, onStatus));
+  }
+
+  function handleSend() {
+    return whileSending(async () => {
+      // Send what is stored, not the copy this card was rendered from.
+      const current = await readItem();
+      if (!current) return;
+
+      if (isRead && !isQueueItemLinked(current, type)) {
+        const cfg = await configStorage.getValue();
+        if (cfg.warnUnmatched !== false) {
+          const ok = await onConfirm(
+            "Unmatched Media Warning",
+            "This reading log is not linked to any AniList entry and will be logged as unmatched. Are you sure you want to proceed?",
+            "warnUnmatched",
+          );
+          if (!ok) return;
+        }
+      }
+
+      const result = await submitQueueItem(current, type, { silent: true });
+      onRefresh();
+      if (!result.ok) {
+        onStatus(
+          result.status ? `⚠ Failed [${result.status}]: ${result.error}` : `⚠ Failed: ${result.error}`,
+          true,
+        );
+      } else if (result.sent > 0) {
+        onStatus("✓ Log sent to NihongoTracker!");
+      }
+    });
+  }
+
+  function handleRetry() {
+    return whileSending(async () => {
+      const reply = await bg({ action: "QUEUE_SEND", targets: retryTargets(item, type) });
+      onRefresh();
+      if (!reply.ok) onStatus(`⚠ Failed: ${reply.error}`, true);
+      else if (reply.failed > 0) onStatus(`⚠ Failed: ${reply.errors[0]}`, true);
+      else if (reply.sent > 0) onStatus("✓ Log sent to NihongoTracker!");
+    });
+  }
+
   async function handleRemove() {
+    if (frozen) return;
     const ok = await onConfirm(
       "Delete Log",
       "Are you sure you want to delete this log?",
     );
     if (!ok) return;
 
-    await removeQueueItem(type, item.id);
-    if (isStremio) {
-      await markStremioProcessed(item);
+    try {
+      onUndoable(await removeQueueItem(type, item.id), "Log removed");
+    } catch (err) {
+      report(err);
     }
-    onStatus("✓ Log removed");
     onRefresh();
   }
 
@@ -415,7 +389,7 @@
   );
 </script>
 
-<div class="qi" class:sending data-type={type}>
+<div class="qi" class:sending={busy} data-type={type}>
   <!-- Top row (title + spinners/volume) -->
   <div class="qi-row top-row">
     <div class="qi-search-wrap">
@@ -432,17 +406,24 @@
         type="text"
         value={titleValue}
         placeholder={searchPlaceholder}
+        readonly={frozen}
+        autocomplete="off"
         oninput={handleTitleInput}
-        onblur={(e) => {
-          handleBlur();
-          handleEditableBlur(e, isStremio ? "contentTitleNative" : "description", (val) => persistFields(item.id, type, isStremio ? { description: val, contentTitleNative: val } : { description: val }, onRefresh));
+        onfocus={handleTitleFocus}
+        use:editable={{
+          accept: (value) => !titleIsSearch && value.trim() !== "",
+          commit: (value) => save(() => persistField(item.id, type, "title", value.trim(), onRefresh)),
+          revert: (original) => (titleValue = original),
+          done: handleTitleDone,
+          onError: report,
+          onKey: (e) => searchDropdown?.handleKey(e) ?? false,
         }}
-        onfocus={(e) => {
-          rememberEditableStart(e);
-          handleFocus();
-        }}
-        onkeydown={handleEditableKeydown}
-        aria-label="Item title"
+        role={isSearchable ? "combobox" : undefined}
+        aria-label={isSearchable ? "Title, or search for a match" : "Item title"}
+        aria-autocomplete={isSearchable ? "list" : undefined}
+        aria-expanded={isSearchable ? searchOpen : undefined}
+        aria-controls={isSearchable ? `matches-${item.id}` : undefined}
+        aria-activedescendant={activeResultId}
       />
       {#if isLinked}
         {#if isSearchable}
@@ -450,20 +431,22 @@
             type="button"
             class="qi-link-status"
             title="Unlink match"
+            aria-label="Unlink match"
+            disabled={frozen}
             onclick={handleUnlink}
             onmouseenter={() => (isUnlinkHovered = true)}
             onmouseleave={() => (isUnlinkHovered = false)}
             style={isUnlinkHovered ? "color: var(--color-error, #f0706a) !important;" : "color: var(--color-success, #3ddc84) !important;"}
           >
             {#if isUnlinkHovered}
-              <svg style="width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round;" viewBox="0 0 24 24">
+              <svg style="width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round;" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M9 17H7A5 5 0 0 1 7 7h2"/>
                 <path d="M15 7h2a5 5 0 1 1 0 10h-2"/>
                 <line x1="8" y1="12" x2="16" y2="12"/>
                 <line x1="2" y1="2" x2="22" y2="22"/>
               </svg>
             {:else}
-              <svg style="width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round;" viewBox="0 0 24 24">
+              <svg style="width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round;" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M9 17H7A5 5 0 0 1 7 7h2"/>
                 <path d="M15 7h2a5 5 0 1 1 0 10h-2"/>
                 <line x1="8" y1="12" x2="16" y2="12"/>
@@ -476,7 +459,7 @@
             title="Matched"
             style="cursor:default; color:var(--color-success, #3ddc84) !important; position:absolute; right:8px; top:50%; transform:translateY(-50%)"
           >
-            <svg style="width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round;" viewBox="0 0 24 24">
+            <svg style="width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round;" viewBox="0 0 24 24" aria-hidden="true">
               <path d="M9 17H7A5 5 0 0 1 7 7h2"/>
               <path d="M15 7h2a5 5 0 1 1 0 10h-2"/>
               <line x1="8" y1="12" x2="16" y2="12"/>
@@ -488,14 +471,13 @@
       {#if isSearchable}
         <SearchDropdown
           bind:this={searchDropdown}
+          bind:expanded={searchOpen}
+          bind:activeId={activeResultId}
+          id={`matches-${item.id}`}
           {searchType}
+          mediaType={readingLogType(item)}
+          hint={titleIsSearch ? "Pick a result to change the match, or unlink to type your own title." : ""}
           onSelect={handleSearchSelect}
-          onMouseDown={() => {
-            if (titleInputEl) {
-              titleInputEl.dataset.committed = "true";
-              titleInputEl.dataset.isMatching = "true";
-            }
-          }}
         />
       {/if}
     </div>
@@ -509,18 +491,18 @@
             type="text"
             inputmode="numeric"
             class="qi-vol-input"
-            bind:value={volInputValue}
-            onkeydown={handleVolumeKey}
-            onblur={commitVolume}
-            aria-label="Volume number"
+            value={volumeVal}
+            use:editable={{ ...countField("volume", 1), done: () => (isEditingVol = false) }}
             use:autofocus
+            aria-label="Volume number"
           />
         {:else}
           <button
             type="button"
             class="qi-vol-pill"
             title="Volume"
-            onclick={startEditVolume}
+            disabled={frozen}
+            onclick={() => (isEditingVol = true)}
           >
             Vol {volumeVal}
           </button>
@@ -533,10 +515,9 @@
             type="number"
             value={item.chars || 0}
             min="0"
+            readonly={frozen}
             style="--chars-len: {String(item.chars || 0).length};"
-            onblur={(e) => handleEditableBlur(e, "chars", (val) => persistField(item.id, type, "chars", Math.max(0, Number(val) || 0), onRefresh))}
-            onfocus={rememberEditableStart}
-            onkeydown={handleEditableKeydown}
+            use:editable={countField("chars", 0)}
             aria-label="Character count"
           />
           <span
@@ -547,7 +528,8 @@
             <button
               type="button"
               class="chars-up"
-              onclick={() => adjustChars(100)}
+              disabled={frozen}
+              onclick={() => step("chars", 100, 0)}
               aria-label="Increment characters"
             >
               <svg viewBox="0 0 10 6" aria-hidden="true"
@@ -557,7 +539,8 @@
             <button
               type="button"
               class="chars-dn"
-              onclick={() => adjustChars(-100)}
+              disabled={frozen}
+              onclick={() => step("chars", -100, 0)}
               aria-label="Decrement characters"
             >
               <svg viewBox="0 0 10 6" aria-hidden="true"
@@ -566,6 +549,20 @@
             </button>
           </div>
         </div>
+        {#if item.pages > 0}
+          <div class="qi-spin-group">
+            <input
+              class="qi-pages"
+              type="number"
+              value={item.pages}
+              min="1"
+              readonly={frozen}
+              use:editable={countField("pages", 1)}
+              aria-label="Page count"
+            />
+            <span style="font-size:10px; color:var(--color-text-muted); padding-right:2px;">pages</span>
+          </div>
+        {/if}
       {/if}
 
       <!-- Minutes Spinner Group -->
@@ -575,9 +572,8 @@
           type="number"
           value={displayMins}
           min="1"
-          onblur={(e) => handleEditableBlur(e, "time", (val) => persistField(item.id, type, "time", isRead ? Math.max(1, Number(val) || 1) * 60 : Math.max(1, Number(val) || 1), onRefresh))}
-          onfocus={rememberEditableStart}
-          onkeydown={handleEditableKeydown}
+          readonly={frozen}
+          use:editable={countField("time", 1, (n) => (isRead ? n * 60 : n))}
           aria-label="Minutes duration"
         />
         <span
@@ -588,7 +584,8 @@
           <button
             type="button"
             class="mins-up"
-            onclick={() => adjustMins(1)}
+            disabled={frozen}
+            onclick={() => step("time", 1, 1)}
             aria-label="Increment minutes"
           >
             <svg viewBox="0 0 10 6" aria-hidden="true"
@@ -598,7 +595,8 @@
           <button
             type="button"
             class="mins-dn"
-            onclick={() => adjustMins(-1)}
+            disabled={frozen}
+            onclick={() => step("time", -1, 1)}
             aria-label="Decrement minutes"
           >
             <svg viewBox="0 0 10 6" aria-hidden="true"
@@ -613,6 +611,7 @@
   <!-- Mid row (channel/reader metadata name & date input) -->
   <div class="qi-row mid-row">
     <span class="qi-meta" title={videoUrl ? source.label : `${source.label} ${source.detail}`.trim()}>
+      {#if isRead}<span class="qi-kind">{readingKindLabel(item)}</span>{/if}
       {#if videoUrl}
         {source.label}
         <a class="qi-open" href={videoUrl} target="_blank" rel="noreferrer">Open video</a>
@@ -621,20 +620,24 @@
         {source.detail}
       {/if}
     </span>
+    {#if canMoveToYesterday([defaultDateStr, ...sessions.map((s: any) => s.date)])}
+      <button type="button" class="qi-yesterday" title="Move to yesterday, at the same time" disabled={frozen} onclick={setYesterday}>
+        Yesterday
+      </button>
+    {/if}
     <input
       type="datetime-local"
       class="qi-date-input"
-          value={toLocalDT(defaultDateStr)}
-          onchange={handleDateChange}
-          onfocus={rememberEditableStart}
-          onkeydown={handleEditableKeydown}
-          aria-label="Log date"
-        />
+      value={toLocalDT(defaultDateStr)}
+      readonly={frozen}
+      use:editable={dateField}
+      aria-label="Log date"
+    />
   </div>
 
   {#if isStremio}
     <div class="stremio-ep-meta">
-      <MediaTypeSelect value={logType} onChange={handleLogTypeChange} disabled={sending} />
+      <MediaTypeSelect value={logType} onChange={handleLogTypeChange} disabled={frozen} />
       {#if logType !== "movie"}
       <span class="unit-lbl-sep">·</span>
       <span class="unit-lbl">Season {displaySeason}</span>
@@ -649,15 +652,14 @@
           type="number"
           min="1"
           value={Math.max(1, Number(item.episodes || 1))}
-          onfocus={rememberEditableStart}
-          onkeydown={handleEditableKeydown}
-          onblur={(e) => handleEditableBlur(e, "episodes", (val) => persistField(item.id, type, "episodes", Math.max(1, Number(val) || 1), onRefresh))}
+          readonly={frozen}
+          use:editable={countField("episodes", 1)}
           aria-label="Episodes count"
         />
         <span class="unit-lbl">episodes watched</span>
         <div class="stepper-buttons">
-          <button type="button" class="step-btn" onclick={() => adjustEpisodes(1)} aria-label="Increment episodes"><svg viewBox="0 0 10 6" aria-hidden="true"><polyline points="1,5 5,1 9,5" /></svg></button>
-          <button type="button" class="step-btn" onclick={() => adjustEpisodes(-1)} aria-label="Decrement episodes"><svg viewBox="0 0 10 6" aria-hidden="true"><polyline points="1,1 5,5 9,1" /></svg></button>
+          <button type="button" class="step-btn" disabled={frozen} onclick={() => step("episodes", 1, 1)} aria-label="Increment episodes"><svg viewBox="0 0 10 6" aria-hidden="true"><polyline points="1,5 5,1 9,5" /></svg></button>
+          <button type="button" class="step-btn" disabled={frozen} onclick={() => step("episodes", -1, 1)} aria-label="Decrement episodes"><svg viewBox="0 0 10 6" aria-hidden="true"><polyline points="1,1 5,5 9,1" /></svg></button>
         </div>
       </div>
       {/if}
@@ -667,10 +669,10 @@
   <!-- Collapsible Episodes list -->
   {#if sessions.length > 1}
     <div class="qi-sessions">
-      <!-- svelte-ignore a11y_no_static_element_interactions -->
       <button
         type="button"
         class="session-summary"
+        aria-expanded={isSessionsOpen}
         onclick={toggleSessionsOpen}
         style="list-style: none; background: none; border: none; text-align: left; width: 100%; padding: 0; cursor: pointer; display: block;"
       >
@@ -679,9 +681,12 @@
 
       {#if isSessionsOpen}
         <div class="session-list">
-          {#each sessions as session, i}
+          {#each sessions as session, i (session.id)}
+            {@const label = isStremio ? `Episode ${i + 1}` : `Session ${i + 1}`}
             <div class="qi-session">
-              <span class="qi-session-num">{isStremio ? i + 1 : `s${i + 1}`}</span>
+              <span class="qi-session-num" title={session.autoSend ? "Sends by itself when the video ends" : undefined}
+                >{isStremio ? i + 1 : `s${i + 1}`}{session.autoSend ? "*" : ""}</span
+              >
 
               {#if isStremio}
                 <span class="stremio-static-meta">Season {session.season || 1} · Ep {session.episode || 1}</span>
@@ -692,11 +697,11 @@
                 <input
                   class="qi-session-chars"
                   type="number"
+                  min="0"
                   value={session.chars || 0}
-                  onfocus={rememberEditableStart}
-                  onkeydown={handleEditableKeydown}
-                  onblur={(e) => handleSessionLocalBlur(e, i, "chars")}
-                  aria-label={`Session ${i + 1} characters`}
+                  readonly={frozen}
+                  use:editable={sessionField(i, "chars", 0)}
+                  aria-label={`${label} characters`}
                   style="width: {Math.min(6, maxCharsLen)}ch;"
                 />
                 <span style="font-size:10px; color:var(--color-text-muted);"
@@ -709,10 +714,9 @@
                 type="number"
                 value={Math.max(1, Math.round(session.secs / 60))}
                 min="1"
-                onfocus={rememberEditableStart}
-                onkeydown={handleEditableKeydown}
-                onblur={(e) => handleSessionLocalBlur(e, i, "mins")}
-                aria-label={`Session ${i + 1} minutes`}
+                readonly={frozen}
+                use:editable={sessionField(i, "mins", 1)}
+                aria-label={`${label} minutes`}
                 style="width: {Math.min(4, maxMinsLen)}ch;"
               />
               <span style="font-size:10px; color:var(--color-text-muted);">min</span>
@@ -721,10 +725,12 @@
                 type="button"
                 class="qi-session-remove send-sess-btn"
                 style="color: var(--color-accent) !important; padding: 0 4px !important; margin-left: 2px;"
-                title="Log episode individually"
+                title={isStremio ? "Log episode individually" : "Log session individually"}
+                aria-label={`Send ${label.toLowerCase()}`}
+                disabled={frozen}
                 onclick={() => handleSendSession(i)}
               >
-                <svg style="width: 10px; height: 10px; fill: currentColor !important;" viewBox="0 0 24 24">
+                <svg style="width: 10px; height: 10px; fill: currentColor !important;" viewBox="0 0 24 24" aria-hidden="true">
                   <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" />
                 </svg>
               </button>
@@ -734,20 +740,17 @@
                 class="qi-session-date-input"
                 style="flex: unset; width: 145px; margin-left: auto;"
                 value={toLocalDT(session.date)}
-                onfocus={rememberEditableStart}
-                onkeydown={handleEditableKeydown}
-                onchange={(e) =>
-                  handleSessionChange(
-                    i,
-                    "date",
-                    (e.target as HTMLInputElement).value,
-                  )}
-                aria-label={`Session ${i + 1} date`}
+                readonly={frozen}
+                use:editable={sessionDateField(i)}
+                aria-label={`${label} date`}
               />
 
               <button
+                type="button"
                 class="qi-session-remove"
-                title="Remove episode"
+                title="Remove"
+                aria-label={`Remove ${label.toLowerCase()}`}
+                disabled={frozen}
                 onclick={() => handleRemoveSession(session.id)}>×</button
               >
             </div>
@@ -757,15 +760,21 @@
     </div>
   {/if}
 
+  <SendFailure view={send} disabled={frozen} onRetry={handleRetry} />
+  {#if sendsWhenFinished && !send.failure}
+    <div class="qi-note">Sends by itself when the video ends</div>
+  {/if}
+
   <!-- Bottom row (Send / Remove buttons) -->
   <div class="qi-row bot-row">
-    <button class="btn btn-amber btn-sm" onclick={handleSend} disabled={sending}
-      >Send</button
+    <button type="button" class="btn btn-amber btn-sm" onclick={handleSend} disabled={frozen}
+      >{busy ? "Sending…" : "Send"}</button
     >
     <button
+      type="button"
       class="btn btn-ghost btn-sm"
       onclick={handleRemove}
-      disabled={sending}>Remove</button
+      disabled={frozen}>Remove</button
     >
   </div>
 </div>
@@ -789,10 +798,39 @@
     color: var(--color-error) !important;
     background: rgba(240, 112, 106, 0.08) !important;
   }
+  .qi-kind {
+    margin-right: 6px;
+    font-size: 10px;
+    color: var(--color-accent, #f0b429);
+  }
+  .qi-note {
+    font-size: 11px;
+    color: var(--color-text-muted, #7a8ca5);
+  }
+  .qi-yesterday {
+    background: none;
+    border: none;
+    color: var(--color-text-muted, #7a8ca5);
+    font-family: var(--font-mono, monospace);
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .qi-yesterday:hover:not(:disabled) {
+    color: var(--color-text, #dde4f0);
+  }
+  .qi-yesterday:disabled,
+  .qi-session-remove:disabled,
+  .step-btn:disabled,
+  .qi-spin-nav button:disabled {
+    opacity: 0.35 !important;
+    cursor: not-allowed !important;
+  }
+  .qi-pages {
+    width: 36px !important;
+  }
   .qi-link-status {
     background: none;
     border: none;
-    outline: none;
     color: var(--color-success, #3ddc84) !important;
     font-size: 12px;
     cursor: pointer;
@@ -849,6 +887,9 @@
     appearance: textfield !important;
     -moz-appearance: textfield !important;
   }
+  .qi-stremio-num:focus-visible {
+    outline: 1px solid var(--color-accent) !important;
+  }
   .qi-stremio-num::-webkit-outer-spin-button,
   .qi-stremio-num::-webkit-inner-spin-button {
     -webkit-appearance: none !important;
@@ -899,6 +940,9 @@
     line-height: 1 !important;
     outline: none !important;
     box-shadow: none !important;
+  }
+  .stepper-buttons .step-btn:focus-visible {
+    outline: 2px solid var(--color-accent) !important;
   }
   .stepper-buttons .step-btn:hover {
     color: var(--color-accent, #f0b429) !important;

@@ -1,38 +1,29 @@
 /**
  * ── Video Badge Configuration ───────────────────────────────────────────────
  *
- * Configuration and helpers for the NT status badge injected on YouTube
- * video players. The badge shows watched time and provides access to the
- * manual log modal.
- *
- * The actual badge DOM is still created in video-tracker.content.ts
- * because it requires tight integration with the video element's play/pause
- * state and YouTube's dynamic DOM. This module provides:
- *
- * - Badge HTML template generation (themeable)
- * - Badge visibility logic helpers
- * - CSS class names as constants (prevents magic strings)
- *
- * ── Future Extensibility ──
- * To add per-site badge styling (e.g., different position on Crunchyroll),
- * extend `getBadgeConfig()` to accept a site identifier.
+ * The NT status badge in the YouTube player shows watched time, says why a video
+ * is not tracked, and opens the manual log modal. Its DOM is built by
+ * `utils/badge-renderer`; this module decides what it says and when it hides.
  */
 
-import type { UITheme } from '@/lib/types';
-import { DEFAULT_THEME } from '@/lib/types';
+import type { NotTrackedReason, VideoClassification } from '@/lib/utils/youtube-classification';
 
 /* ── CSS class constants (prevent magic strings in content script) ── */
 export const BADGE_ID = 'nt-status-badge';
 export const BADGE_TIME_CLASS = 'nt-time-label';
 export const BADGE_LOGO_CLASS = 'nt-badge-logo';
-export const BADGE_CONTAINER_CLASS = 'nt-badge-container';
+export const BADGE_NOT_TRACKED_CLASS = 'nt-not-tracked';
+export const BADGE_AUTO_SEND_CLASS = 'nt-auto-send';
 
 /** Configuration for badge visibility based on user settings */
 export interface BadgeVisibilityConfig {
   hideButtons?: boolean;
   hideIfNotJapanese?: boolean;
   hideMusic?: boolean;
+  logSubtitledVideos?: boolean;
 }
+
+export type BadgeStatus = 'tracking' | 'queued' | 'auto-send' | 'logged' | NotTrackedReason;
 
 /**
  * Determine whether the badge should be visible based on user settings
@@ -54,20 +45,39 @@ export function shouldHideBadge(
 }
 
 /**
- * Generate the inner HTML for the NT status badge.
- *
- * @param logoSvgHtml - Inline SVG string for the NT logo
- * @param initialTime - Initial time display text (e.g., "00:00")
- * @param theme - Optional theme override
- * @returns HTML string ready for `badge.innerHTML = ...`
+ * The same for a classified video. A channel rule overrides the language and
+ * music options, so a channel set to "never" stays visible to be changed back.
  */
-export function createBadgeInnerHTML(
-  logoSvgHtml: string,
-  initialTime: string = '00:00',
-  _theme: UITheme = DEFAULT_THEME,
-): string {
-  return `
-    <span class="${BADGE_LOGO_CLASS}">${logoSvgHtml}</span>
-    <span class="${BADGE_TIME_CLASS}">${initialTime}</span>
-  `;
+export function isBadgeHidden(cfg: BadgeVisibilityConfig, video: VideoClassification): boolean {
+  const ruled = video.channelRule !== undefined;
+  // A clip subtitled in another language counts as non-Japanese unless opted in.
+  const japanese = ruled || (video.isJapanese && (cfg.logSubtitledVideos === true || !video.isForeignSubtitled));
+  return shouldHideBadge(cfg, japanese, !ruled && video.isMusic);
 }
+
+export function badgeStatus(
+  session: { saved: boolean; logged: boolean } | null,
+  reason: NotTrackedReason | null,
+  autoSend: boolean,
+): BadgeStatus {
+  if (session?.logged) return 'logged';
+  if (reason) return reason;
+  if (!session?.saved) return 'tracking';
+  return autoSend ? 'auto-send' : 'queued';
+}
+
+export const isNotTrackedStatus = (status: BadgeStatus): boolean =>
+  status !== 'tracking' && status !== 'queued' && status !== 'auto-send';
+
+const TOOLTIPS: Record<BadgeStatus, string> = {
+  tracking: 'Log this video manually',
+  queued: 'Queued. Click to log manually',
+  'auto-send': 'Will be sent when the video ends. Click to log manually',
+  logged: 'Logged manually: not tracked again until another video or a restart',
+  channel: 'Not tracked: you chose never to track this channel. Click to change',
+  'not-japanese': 'Not tracked: does not look Japanese. Click to log or change',
+  music: 'Not tracked: music video. Click to log or change',
+  subtitled: 'Not tracked: subtitled in another language. Click to log or change',
+};
+
+export const badgeTooltip = (status: BadgeStatus): string => TOOLTIPS[status];

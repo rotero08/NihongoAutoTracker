@@ -3,24 +3,29 @@
  *
  * Device authentication, token upkeep, and the import of watched history into
  * the Stremio queue. What a history item *is* (anime, TV show, movie) and which
- * catalogue entry it maps to is decided in `trakt-matching.ts`.
+ * catalogue entry it maps to is decided in `trakt-matching.ts`. The import runs
+ * in the background; in auto mode it sends through the queue like any other log.
  */
 
 import { clearAnimeMappingCaches } from '@/lib/api/anime-mapping';
-import { submitLog } from '@/lib/api/nihongotracker';
-import { matchTraktEpisode, matchTraktMovie, type TraktHistoryItem } from '@/lib/api/trakt-matching';
+import { patchConfig } from '@/lib/api/nihongotracker';
+import { matchTraktEpisode, matchTraktMovie, normalizeTitle, type TraktHistoryItem } from '@/lib/api/trakt-matching';
 import { STREMIO_SYNC_STATE_KEY, USER_AGENT } from '@/lib/constants';
+import type { ConfigPatch } from '@/lib/messaging/protocol';
 import { configStorage } from '@/lib/storage/config';
 import { addDebugLog } from '@/lib/storage/debug';
 import {
+  executeQueueTransaction,
   stremioProcessedStorage,
   stremioQueueStorage,
   updateStremioQueueAtomic,
 } from '@/lib/storage/queues';
 import type { QueuedStremioLog, TrackerConfig } from '@/lib/types';
 import { withCrossContextLock } from '@/lib/utils/locks';
+import { normalizeAdjust, writeTotals } from '@/lib/utils/math';
 import { fetchWithTimeout } from '@/lib/utils/net';
-import { getItemPayloads } from '@/lib/utils/queue-actions';
+import { submitQueueItem } from '@/lib/utils/queue-actions';
+import { notify } from '@/lib/utils/toast';
 import { storage } from 'wxt/utils/storage';
 
 const TRAKT_BASE = 'https://api.trakt.tv';
@@ -35,15 +40,45 @@ const IMPORT_LOCK = 'nat:stremio-import';
 /** Refresh this long before the access token actually expires. */
 const TOKEN_EXPIRY_MARGIN_MS = 60_000;
 
+const REAUTHORIZE_MESSAGE = 'Trakt authorization has expired. Authorize Trakt again in Settings → Stremio.';
+
+/** Trakt no longer accepts the sign-in; only the user can fix that. */
+class TraktAuthError extends Error {
+  constructor() {
+    super(REAUTHORIZE_MESSAGE);
+  }
+}
+
 /* ── Device authentication ────────────────────────────────────────────────── */
 
-export async function startTraktDeviceAuth(): Promise<{
-  verificationUrl: string;
-  userCode: string;
+/** A sign-in waiting for its code to be entered on trakt.tv. */
+export interface PendingTraktAuth {
+  clientId: string;
   deviceCode: string;
+  userCode: string;
+  verificationUrl: string;
+  /** Seconds between polls. */
   interval: number;
   expiresIn: number;
-}> {
+  expiresAt: number;
+}
+
+/** Stored so the settings page can resume a sign-in after it was closed. */
+const pendingAuthStorage = storage.defineItem<PendingTraktAuth | null>('local:traktDeviceAuth', { fallback: null });
+
+/** The sign-in started with the current client id, while its code still works. */
+export async function getPendingTraktAuth(): Promise<PendingTraktAuth | null> {
+  const pending = await pendingAuthStorage.getValue();
+  if (!pending) return null;
+  const { traktClientId } = await configStorage.getValue();
+  if (pending.expiresAt > Date.now() && pending.clientId === traktClientId) return pending;
+  await pendingAuthStorage.removeValue();
+  return null;
+}
+
+export const cancelTraktDeviceAuth = (): Promise<void> => pendingAuthStorage.removeValue();
+
+export async function startTraktDeviceAuth(): Promise<PendingTraktAuth> {
   const config = await configStorage.getValue();
   requireTraktApp(config);
 
@@ -53,21 +88,34 @@ export async function startTraktDeviceAuth(): Promise<{
     body: { client_id: config.traktClientId },
   });
 
-  return {
-    verificationUrl: data.verification_url,
-    userCode: data.user_code,
+  const pending: PendingTraktAuth = {
+    clientId: config.traktClientId!,
     deviceCode: data.device_code,
+    userCode: data.user_code,
+    verificationUrl: data.verification_url,
     interval: data.interval ?? 5,
     expiresIn: data.expires_in,
+    expiresAt: Date.now() + data.expires_in * 1000,
   };
+  await pendingAuthStorage.setValue(pending);
+  return pending;
 }
+
+/** Device token statuses that end a sign-in (Trakt's device flow). */
+const DEVICE_CODE_ERRORS: Record<number, string> = {
+  404: 'This Trakt code is not valid. Authorize Trakt again.',
+  409: 'This Trakt code was already used. Authorize Trakt again.',
+  410: 'The Trakt code expired. Authorize Trakt again.',
+  418: 'The Trakt sign-in was declined.',
+};
 
 export async function pollTraktDeviceAuth(deviceCode: string): Promise<'pending' | 'authorized'> {
   const config = await configStorage.getValue();
   requireTraktApp(config);
 
+  let token: any;
   try {
-    const token = await traktFetch(config, '/oauth/device/token', {
+    token = await traktFetch(config, '/oauth/device/token', {
       method: 'POST',
       auth: false,
       body: {
@@ -75,22 +123,42 @@ export async function pollTraktDeviceAuth(deviceCode: string): Promise<'pending'
         ...clientCredentials(config),
       },
     });
-
-    const latest = await configStorage.getValue();
-    await patchConfig({
-      ...tokenFields(token),
-      stremioActivatedAt: latest.stremioActivatedAt || new Date().toISOString(),
-    });
-    return 'authorized';
   } catch (error: any) {
-    if (error?.status === 400 && (!error.data || /authorization_pending|pending/i.test(String(error.data?.error)))) {
-      return 'pending';
-    }
-    throw error;
+    const status: number | undefined = error?.status;
+    // Not approved yet, asked too often, or Trakt is unreachable: keep waiting.
+    const waiting = status === undefined || status === 429 || status >= 500
+      || (status === 400 && (!error.data || /authorization_pending|pending/i.test(String(error.data?.error))));
+    if (waiting) return 'pending';
+    await pendingAuthStorage.removeValue();
+    throw new Error(DEVICE_CODE_ERRORS[status] ?? error.message);
   }
+
+  const latest = await configStorage.getValue();
+  await patchConfig({
+    ...tokenFields(token),
+    stremioActivatedAt: latest.stremioActivatedAt || new Date().toISOString(),
+  });
+  await pendingAuthStorage.removeValue();
+  return 'authorized';
+}
+
+/** Forget the Trakt sign-in, finished or not (Disconnect, or a new client id). */
+export function disconnectTrakt(): Promise<void> {
+  // Under the refresh lock, so a refresh in progress cannot write tokens back.
+  return withCrossContextLock(TOKEN_REFRESH_LOCK, async () => {
+    await patchConfig(NO_TOKENS);
+    await pendingAuthStorage.removeValue();
+  });
 }
 
 /* ── Token upkeep ─────────────────────────────────────────────────────────── */
+
+const NO_TOKENS: ConfigPatch = {
+  traktAccessToken: null,
+  traktRefreshToken: null,
+  traktExpiresAt: null,
+  traktRefreshBackoffUntil: null,
+};
 
 function tokenFields(token: any): Partial<TrackerConfig> {
   return {
@@ -101,17 +169,6 @@ function tokenFields(token: any): Partial<TrackerConfig> {
   };
 }
 
-/**
- * Merge a few fields into the stored config. The config is one shared object
- * that every settings tab rewrites; writing back a copy read before a network
- * round-trip would silently undo whatever was saved in the meantime.
- */
-async function patchConfig(patch: Partial<TrackerConfig>): Promise<TrackerConfig> {
-  const next = { ...(await configStorage.getValue()), ...patch };
-  await configStorage.setValue(next);
-  return next;
-}
-
 const needsRefresh = (config: TrackerConfig) =>
   !!config.traktRefreshToken && Date.now() >= Number(config.traktExpiresAt ?? 0) - TOKEN_EXPIRY_MARGIN_MS;
 
@@ -119,6 +176,16 @@ const isInvalidGrant = (error: any) =>
   error?.data?.error === 'invalid_grant' || /invalid_grant/i.test(String(error?.message ?? ''));
 
 let refreshInFlight: Promise<TrackerConfig> | null = null;
+
+/** Trakt rejected the sign-in: forget it and say so, once. */
+async function dropTraktAuth(rejected?: string): Promise<void> {
+  const latest = await configStorage.getValue();
+  if (!latest.traktAccessToken && !latest.traktRefreshToken) return;
+  // Signed in again meanwhile.
+  if (rejected && latest.traktAccessToken !== rejected) return;
+  await patchConfig(NO_TOKENS);
+  notify('Trakt', REAUTHORIZE_MESSAGE);
+}
 
 /**
  * Config holding a usable access token.
@@ -134,16 +201,21 @@ async function ensureFreshTraktToken(): Promise<TrackerConfig> {
   const config = await configStorage.getValue();
   if (!needsRefresh(config)) return config;
 
-  refreshInFlight ??= withCrossContextLock(TOKEN_REFRESH_LOCK, refreshTraktToken).finally(() => {
+  refreshInFlight ??= withCrossContextLock(TOKEN_REFRESH_LOCK, () => refreshTraktToken()).finally(() => {
     refreshInFlight = null;
   });
   return refreshInFlight;
 }
 
-async function refreshTraktToken(): Promise<TrackerConfig> {
+/** @param rejected - An access token Trakt refused; it is replaced even if it has not expired. */
+async function refreshTraktToken(rejected?: string): Promise<TrackerConfig> {
   // Whoever held the lock before us may already have refreshed.
   const config = await configStorage.getValue();
-  if (!needsRefresh(config)) return config;
+  if (rejected ? config.traktAccessToken !== rejected : !needsRefresh(config)) return config;
+  if (!config.traktRefreshToken) {
+    await dropTraktAuth(rejected);
+    throw new TraktAuthError();
+  }
 
   const backoffUntil = Number(config.traktRefreshBackoffUntil ?? 0);
   if (Date.now() < backoffUntil) {
@@ -162,7 +234,8 @@ async function refreshTraktToken(): Promise<TrackerConfig> {
         grant_type: 'refresh_token',
       },
     });
-    return await patchConfig(tokenFields(token));
+    await patchConfig(tokenFields(token));
+    return await configStorage.getValue();
   } catch (error: any) {
     // A context without Web Locks may have rotated the token under us; if the
     // stored one is newer and valid, the "failure" is just us being late.
@@ -174,13 +247,8 @@ async function refreshTraktToken(): Promise<TrackerConfig> {
     if (isInvalidGrant(error)) {
       // The refresh token is revoked or expired: retrying can never succeed.
       // Drop the credentials so the settings page shows "not authorized".
-      await patchConfig({
-        traktAccessToken: undefined,
-        traktRefreshToken: undefined,
-        traktExpiresAt: undefined,
-        traktRefreshBackoffUntil: 0,
-      });
-      throw new Error('Trakt authorization has expired. Authorize Trakt again in Settings → Stremio.');
+      await dropTraktAuth(config.traktAccessToken);
+      throw new TraktAuthError();
     }
 
     let backoffMs = error?.status === 429 ? 30 * 60 * 1000 : 15 * 60 * 1000;
@@ -205,6 +273,11 @@ export interface StremioImportResult {
   imported: number;
   checked: number;
   filteredOut: number;
+  /** Could not be looked up because a service failed; retried by the next import. */
+  unresolved: number;
+  /** Auto mode: logs NihongoTracker accepted, and logs left in the queue. */
+  sent: number;
+  failed: number;
   /** Trakt reported no new activity, so its history was not downloaded. */
   skipped?: boolean;
 }
@@ -234,7 +307,7 @@ export function importStremioFromTrakt(options: { force?: boolean } = {}): Promi
 }
 
 async function runImport(force: boolean): Promise<StremioImportResult> {
-  const result: StremioImportResult = { imported: 0, checked: 0, filteredOut: 0 };
+  const result: StremioImportResult = { imported: 0, checked: 0, filteredOut: 0, unresolved: 0, sent: 0, failed: 0 };
 
   const stored = await configStorage.getValue();
   if (!stored.stremioEnabled || !stored.traktAccessToken) return result;
@@ -249,7 +322,7 @@ async function runImport(force: boolean): Promise<StremioImportResult> {
   // only grows, and most polls find nothing new in it.
   const fingerprint = `${startAt}|${japaneseOnly}`;
   const previous = await storage.getItem<StremioSyncState>(STREMIO_SYNC_STATE_KEY);
-  const activity = await fetchLastActivity(config);
+  const activity = await fetchLastActivity();
   const sameSettings = !force && !!activity && previous?.fingerprint === fingerprint;
   const episodesChanged = !sameSettings || previous?.episodesWatchedAt !== activity!.episodesWatchedAt;
   const moviesChanged = !sameSettings || previous?.moviesWatchedAt !== activity!.moviesWatchedAt;
@@ -259,8 +332,8 @@ async function runImport(force: boolean): Promise<StremioImportResult> {
   }
 
   const [episodes, movies] = await Promise.all([
-    episodesChanged ? fetchTraktHistory(config, 'episodes', startAt) : [],
-    moviesChanged ? fetchTraktHistory(config, 'movies', startAt) : [],
+    episodesChanged ? fetchTraktHistory('episodes', startAt) : [],
+    moviesChanged ? fetchTraktHistory('movies', startAt) : [],
   ]);
 
   const history = [...episodes, ...movies].sort(
@@ -269,15 +342,10 @@ async function runImport(force: boolean): Promise<StremioImportResult> {
   result.checked = history.length;
 
   const processed = new Set(await stremioProcessedStorage.getValue());
-  const processedBefore = processed.size;
   const currentQueue = await stremioQueueStorage.getValue();
-  const queued = new Set(
-    currentQueue.flatMap((item) => [item.traktHistoryId, ...(item.traktHistoryIds ?? [])].filter(Boolean)),
-  );
-  const saveProcessed = () => stremioProcessedStorage.setValue([...processed].slice(-PROCESSED_IDS_LIMIT));
+  const queued = new Set(currentQueue.flatMap((item) => [...historyIds(item)]));
 
   const importedItems: QueuedStremioLog[] = [];
-  let unresolved = 0;
 
   for (const item of history) {
     const historyId = String(item.id);
@@ -293,64 +361,67 @@ async function runImport(force: boolean): Promise<StremioImportResult> {
     } catch (error) {
       // One item that cannot be resolved right now must not cost the rest of
       // the batch. It stays unprocessed and is picked up by the next import.
-      unresolved += 1;
+      result.unresolved += 1;
       await addDebugLog('WARN', 'Stremio', `Could not resolve Trakt history item ${historyId}; it will be retried`, error);
     }
   }
   result.imported = importedItems.length;
 
-  if (config.stremioQueueMode === 'auto') {
-    const unsent: QueuedStremioLog[] = [];
-    for (const item of importedItems) {
-      const res = await submitLog(getItemPayloads(item, 'stremio')[0], true);
-      if (res.success) {
-        // Recorded per item: if the worker stops mid-batch, what was already
-        // sent must not be sent again by the next run.
-        processed.add(item.traktHistoryId);
-        await saveProcessed();
-      } else {
-        unsent.push(item);
-      }
-    }
-    importedItems.length = 0;
-    importedItems.push(...unsent);
-  }
-
   if (importedItems.length > 0) {
-    await updateStremioQueueAtomic((queue) => mergeStremioQueueItems(queue, importedItems));
-    for (const item of importedItems) processed.add(item.traktHistoryId);
+    const auto = config.stremioQueueMode === 'auto';
+    let cards: QueuedStremioLog[] = [];
+    await updateStremioQueueAtomic((queue) => {
+      const merged = mergeStremioQueueItems(queue, importedItems, takesEpisodes(auto));
+      cards = merged.cards;
+      return merged.queue;
+    });
+    // Queued first and then sent: once queued, nothing is lost or imported twice.
+    await markProcessed(importedItems.map((item) => item.traktHistoryId));
+    if (auto) await sendCards(cards, result);
   }
-
-  if (processed.size !== processedBefore) await saveProcessed();
 
   // Remember the activity markers only when everything seen was dealt with;
   // otherwise the next poll would skip the items that still need a retry.
-  if (activity && unresolved === 0) {
+  if (activity && result.unresolved === 0) {
     await storage.setItem<StremioSyncState>(STREMIO_SYNC_STATE_KEY, { fingerprint, ...activity });
   }
 
   return result;
 }
 
+/** Add ids to the processed list, which removing a queued card writes as well. */
+function markProcessed(ids: string[]): Promise<void> {
+  return executeQueueTransaction(async () => {
+    const stored = await stremioProcessedStorage.getValue();
+    await stremioProcessedStorage.setValue([...new Set([...stored, ...ids])].slice(-PROCESSED_IDS_LIMIT));
+  });
+}
+
+/** Auto mode: send the cards that received new history, through the queue. */
+async function sendCards(cards: QueuedStremioLog[], result: StremioImportResult): Promise<void> {
+  for (const card of cards) {
+    const outcome = await submitQueueItem(card, 'stremio', { auto: true, silent: true });
+    result.sent += outcome.sent;
+    result.failed += outcome.failed;
+  }
+}
+
 /** When the user last watched an episode / a movie, per Trakt. Null when the probe itself fails. */
-async function fetchLastActivity(
-  config: TrackerConfig,
-): Promise<Pick<StremioSyncState, 'episodesWatchedAt' | 'moviesWatchedAt'> | null> {
+async function fetchLastActivity(): Promise<Pick<StremioSyncState, 'episodesWatchedAt' | 'moviesWatchedAt'> | null> {
   try {
-    const activities = await traktFetch(config, '/sync/last_activities');
+    const activities = await traktApi('/sync/last_activities');
     return {
       episodesWatchedAt: String(activities?.episodes?.watched_at ?? ''),
       moviesWatchedAt: String(activities?.movies?.watched_at ?? ''),
     };
   } catch (error) {
-    // An auth failure will fail the history request too; let it surface there.
+    if (error instanceof TraktAuthError) throw error;
     await addDebugLog('WARN', 'Stremio', 'Trakt activity probe failed; downloading full history', error);
     return null;
   }
 }
 
 async function fetchTraktHistory(
-  config: TrackerConfig,
   type: 'episodes' | 'movies',
   startAt: string,
 ): Promise<TraktHistoryItem[]> {
@@ -358,7 +429,7 @@ async function fetchTraktHistory(
 
   for (let page = 1; page <= HISTORY_MAX_PAGES; page += 1) {
     const query = `start_at=${encodeURIComponent(startAt)}&extended=full&page=${page}&limit=${HISTORY_PAGE_SIZE}`;
-    const pageItems = await traktFetch(config, `/sync/history/${type}?${query}`);
+    const pageItems = await traktApi(`/sync/history/${type}?${query}`);
     if (!Array.isArray(pageItems) || pageItems.length === 0) break;
 
     items.push(...pageItems);
@@ -368,50 +439,93 @@ async function fetchTraktHistory(
   return items;
 }
 
-function mergeStremioQueueItems(queue: QueuedStremioLog[], items: QueuedStremioLog[]) {
-  const next = [...queue];
+/* ── Merging into the queue ───────────────────────────────────────────────── */
 
-  for (const item of items) {
-    if (item.traktType !== 'episode') {
-      next.push(item);
-      continue;
-    }
+const historyIds = (card: QueuedStremioLog): Set<string> =>
+  new Set([card.traktHistoryId, ...(card.traktHistoryIds ?? [])].filter(Boolean));
 
-    const key = getStremioSeriesKey(item);
-    const idx = next.findIndex((queuedItem) => queuedItem.traktType === 'episode' && getStremioSeriesKey(queuedItem) === key);
-    if (idx === -1) {
-      next.push({ ...item, traktHistoryIds: [item.traktHistoryId] });
-      continue;
-    }
+/** The catalogue entry a card is linked to; '' when unmatched. */
+const mediaKey = (card: QueuedStremioLog): string => {
+  const id = String(card.mediaId || card.mediaData?.contentId || '');
+  return id.startsWith('trakt:') ? '' : id;
+};
 
-    const existing = next[idx];
-    const historyIds = new Set([existing.traktHistoryId, ...(existing.traktHistoryIds ?? [])].filter(Boolean));
-    if (historyIds.has(item.traktHistoryId)) continue;
+const seriesTitle = (card: QueuedStremioLog): string => {
+  const title = card.contentTitleRomaji || card.contentTitleEnglish || card.contentTitleNative || '';
+  return normalizeTitle(title) || title;
+};
 
-    const sessions = [
-      ...(existing.sessions ?? []),
-      ...(item.sessions ?? []),
-    ].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-    historyIds.add(item.traktHistoryId);
-
-    next[idx] = {
-      ...existing,
-      date: sessions[0]?.date ?? existing.date,
-      description: existing.contentTitleNative || existing.description,
-      episodes: sessions.length,
-      time: Math.max(1, Math.round(sessions.reduce((sum, session) => sum + (session.secs || 0), 0) / 60)),
-      sessions,
-      traktHistoryIds: [...historyIds],
-    };
+/** Whether an imported episode belongs on a queued card. */
+function isSameSeries(card: QueuedStremioLog, item: QueuedStremioLog): boolean {
+  if (card.traktType !== 'episode') return false;
+  const cardMedia = mediaKey(card);
+  const itemMedia = mediaKey(item);
+  // A linked card only takes episodes matched to the same catalogue entry.
+  if (cardMedia || itemMedia) return cardMedia === itemMedia;
+  // Cards from older versions have no show id: their titles must do.
+  if (card.traktShowId && item.traktShowId) {
+    if (card.traktShowId !== item.traktShowId) return false;
+  } else if (seriesTitle(card) !== seriesTitle(item)) {
+    return false;
   }
-
-  return next;
+  // AniList has one entry per season, so unmatched anime seasons stay apart.
+  return item.logType !== 'anime'
+    || card.season === item.season
+    || !!card.sessions?.some((session) => session.season === item.season);
 }
 
-function getStremioSeriesKey(item: QueuedStremioLog) {
-  const mediaKey = item.mediaId || item.mediaData?.contentId;
-  if (mediaKey) return `media:${mediaKey}`;
-  return `title:${slugify(item.contentTitleRomaji || item.contentTitleEnglish || item.contentTitleNative)}`;
+/**
+ * Which queued cards may take new episodes. Auto mode sends the cards it adds
+ * to, so it only adds to ones that were already going out by themselves; queue
+ * mode keeps clear of those still being retried.
+ */
+const takesEpisodes = (auto: boolean) => (card: QueuedStremioLog): boolean => {
+  if (auto) return card.send?.auto === true;
+  return !(card.send?.auto && (card.send.state !== 'failed' || card.send.nextRetryAt !== undefined));
+};
+
+/**
+ * Add imported history to the queue: a movie gets its own card, an episode joins
+ * the card of its series. Hand edits of a card are kept.
+ *
+ * @param takes - Which already queued cards may take new episodes
+ * @returns the new queue, and the cards that received something
+ */
+export function mergeStremioQueueItems(
+  queue: QueuedStremioLog[],
+  items: QueuedStremioLog[],
+  takes: (card: QueuedStremioLog) => boolean = () => true,
+): { queue: QueuedStremioLog[]; cards: QueuedStremioLog[] } {
+  const next = [...queue];
+  const touched = new Set<string>();
+
+  for (const item of items) {
+    if (next.some((card) => historyIds(card).has(item.traktHistoryId))) continue;
+    const index = item.traktType === 'episode'
+      ? next.findIndex((card) => (touched.has(card.id) || takes(card)) && isSameSeries(card, item))
+      : -1;
+
+    if (index === -1) {
+      next.push(item.traktType === 'episode' ? { ...item, traktHistoryIds: [item.traktHistoryId] } : item);
+      touched.add(item.id);
+      continue;
+    }
+
+    const card = { ...next[index] };
+    const ids = historyIds(card);
+    // Hand-edited totals go into `adjust` before the sessions change, so they survive it.
+    normalizeAdjust(card, 'stremio');
+    card.sessions = [...(card.sessions ?? []), ...item.sessions]
+      .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+    if (!card.edited?.date) card.date = card.sessions[0]?.date ?? card.date;
+    card.traktHistoryIds = [...ids, item.traktHistoryId];
+    card.traktShowId ??= item.traktShowId;
+    writeTotals(card, 'stremio');
+    next[index] = card;
+    touched.add(card.id);
+  }
+
+  return { queue: next, cards: next.filter((card) => touched.has(card.id)) };
 }
 
 async function toQueuedStremioLog(
@@ -440,6 +554,7 @@ async function toQueuedStremioLog(
 
     return {
       ...common,
+      traktShowId: item.show?.ids?.trakt ? String(item.show.ids.trakt) : undefined,
       logType: match.logType,
       contentTitleNative: media?.contentTitleNative || title,
       contentTitleEnglish: media?.contentTitleEnglish || title,
@@ -493,6 +608,26 @@ async function toQueuedStremioLog(
 
 /* ── HTTP ─────────────────────────────────────────────────────────────────── */
 
+/** An API call on the user's behalf. A rejected token is refreshed once, then dropped. */
+async function traktApi(path: string): Promise<any> {
+  const config = await ensureFreshTraktToken();
+  if (!config.traktAccessToken) throw new TraktAuthError();
+  try {
+    return await traktFetch(config, path);
+  } catch (error: any) {
+    if (error?.status !== 401) throw error;
+  }
+
+  const refreshed = await withCrossContextLock(TOKEN_REFRESH_LOCK, () => refreshTraktToken(config.traktAccessToken));
+  try {
+    return await traktFetch(refreshed, path);
+  } catch (error: any) {
+    if (error?.status !== 401) throw error;
+    await dropTraktAuth(refreshed.traktAccessToken);
+    throw new TraktAuthError();
+  }
+}
+
 async function traktFetch(config: TrackerConfig, path: string, options: any = {}) {
   const response = await fetchWithTimeout(`${TRAKT_BASE}${path}`, {
     method: options.method ?? 'GET',
@@ -539,10 +674,6 @@ function isJapaneseTraktItem(item: TraktHistoryItem): boolean {
   const media = item.type === 'episode' ? item.show : item.movie;
   const lang = String(media?.language || '').toLowerCase();
   return lang === 'ja' || lang === 'jpn' || lang === 'japanese';
-}
-
-function slugify(value: string): string {
-  return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
 }
 
 function tryJson(text: string) {

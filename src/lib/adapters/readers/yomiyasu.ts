@@ -1,52 +1,39 @@
-import type { ReaderAdapter, TrackerConfig } from '@/lib/types';
-import { extractAdvancedCharCount } from '@/lib/utils/reader-char-extractor';
+import type { TtuReader } from './types';
 
-export const yomiyasuAdapter: ReaderAdapter = {
+/** The title suffixes older versions knew. */
+const legacyTitle = (rawTitle: string) => rawTitle.replace(/\s*\|\s*YomiYasu Reader\s*/i, '')
+  .replace(/^YomiYasu\s*-\s*/i, '')
+  .trim() || rawTitle;
+
+/**
+ * YomiYasu is self-hosted and opens a book in a frame under /ebook/b; the
+ * registry decides which frame it is.
+ */
+export const yomiyasuAdapter: TtuReader = {
+  id: 'yomiyasu',
   name: 'YomiYasu Reader',
-  hostname: 'manga.manabe.es',
+  hostname: '',
 
-  isEnabled(config: TrackerConfig): boolean {
+  isEnabled(config) {
     return config.yomiyasuEnabled !== false;
   },
 
-  getThemeOverride(config: TrackerConfig): string | undefined {
-    return config.yomiyasuThemeOverride;
+  isReadingViewActive(doc) {
+    return !!doc.querySelector('.book-content-container, .book-content, .reader-container, .writing-container, #writing-container');
   },
 
-  findInsertPoint() {
-    const container = document.querySelector('.reader-container, main, #app');
-    if (container) return { el: container, pos: 'beforeend' };
-    return document.body ? { el: document.body, pos: 'beforeend' } : null;
+  getTitle(rawTitle) {
+    // Current YomiYasu titles its pages "<book> · YomiYasu".
+    return legacyTitle(rawTitle).replace(/\s*[·|]\s*YomiYasu(\s+Reader)?\s*$/i, '').trim() || rawTitle;
   },
 
-  extractCharCount(): number | null {
-    const advancedCount = extractAdvancedCharCount('.reader-container, .book-content');
-    if (advancedCount !== null) return advancedCount.current;
-
-    const pageElements = document.querySelectorAll('.page-indicator, [data-page], .current-page');
-    for (const element of pageElements) {
-      const text = (element as HTMLElement).innerText || '';
-      const match = text.match(/(\d+)\s*\/\s*(\d+)/);
-      if (match) {
-        const current = parseInt(match[1], 10);
-        if (!isNaN(current) && current > 0) return current;
-      }
-    }
-    return null;
+  isPlaceholderTitle(title) {
+    // "Lector de novelas · YomiYasu" is shown while the book loads.
+    return !title || /^(YomiYasu( Reader)?|Lector de novelas(\s*·\s*YomiYasu)?)$/i.test(title);
   },
 
-  getTitle(rawTitle?: string): string {
-    const raw = rawTitle || document.title;
-    return raw.replace(/\s*\|\s*YomiYasu Reader\s*/i, '')
-              .replace(/^YomiYasu\s*-\s*/i, '')
-              .trim() || raw;
+  legacyTitles(rawTitle) {
+    const old = legacyTitle(rawTitle);
+    return old === this.getTitle(rawTitle) ? [] : [old];
   },
-
-  isReadingViewActive(doc: Document): boolean {
-    return !!doc.querySelector('.reader-container, .book-content, .writing-container, #writing-container');
-  },
-
-  onTick(_ttuState: any, _stateRefs: any): void {
-    // Left empty for future platform-specific updates
-  }
 };

@@ -1,149 +1,208 @@
 <!--
   ── ReadersTab.svelte ────────────────────────────────────────────────────────
-  Reader integration settings: tracking workflows, regex rules, and site status.
-  Saves all settings automatically on any change.
+  Reader integration settings: tracking workflow, the supported readers and
+  their sites, the timer and title rules. Saves on every change. The reader
+  list comes from the registry (lib/reading/readers).
 -->
 <script lang="ts">
+  import { onDestroy } from "svelte";
+  import { browser } from "wxt/browser";
   import { configStorage } from "@/lib/storage/config";
+  import { patchConfig } from "@/lib/api/nihongotracker";
+  import { bg } from "@/lib/messaging/client";
+  import type { ConfigPatch } from "@/lib/messaging/protocol";
   import { DEFAULT_TITLE_REGEXES } from "@/lib/constants";
+  import { READERS, findDescriptor, readerEnabled } from "@/lib/reading/readers";
+  import { DEFAULT_CHARS_PER_HOUR } from "@/lib/reading/speed";
+  import type { ReaderDescriptor } from "@/lib/reading/types";
+  import type { TrackerConfig } from "@/lib/types";
+  import { boundedInt, parseReaderHost, readerEnabledPatch } from "@/lib/ui/settings-values";
 
   interface Props {
     onStatus: (msg: string, err?: boolean) => void;
+    onConfirm: (title: string, msg: string) => Promise<boolean>;
   }
-  let { onStatus }: Props = $props();
+  let { onStatus, onConfirm }: Props = $props();
 
-  /* ── State ── */
-  let readerAutoSave = $state(true);
-  let readerDirectSend = $state(false);
-  let hideUnavailableActions = $state(false); // Global toggle to hide unavailable controls
-  let ttuEnabled = $state(true);
-  let yatsuEnabled = $state(true);
-  let yomiyasuEnabled = $state(true);
-  let regexes: Array<{ desc: string; re: string }> = $state([]);
+  const IDLE_DEFAULT = 5;
+
+  let config = $state.raw<TrackerConfig>({});
+  let hostDrafts = $state<Record<string, string>>({});
   let newDesc = $state("");
   let newRe = $state("");
   let regexOpen = $state(false);
 
+  const readerAutoSave = $derived(config.readerAutoSave ?? config.ttuAutoSave ?? true);
+  const readerDirectSend = $derived(config.readerDirectSend ?? config.ttuDirectSend ?? false);
+  const regexes = $derived<Array<{ desc: string; re: string }>>(config.titleRegexes ?? [...DEFAULT_TITLE_REGEXES]);
+
   export async function load() {
-    const cfg = (await configStorage.getValue()) as any;
-    readerAutoSave = cfg.readerAutoSave ?? cfg.ttuAutoSave ?? true;
-    readerDirectSend = cfg.readerDirectSend ?? cfg.ttuDirectSend ?? false;
-    hideUnavailableActions = cfg.hideUnavailableActions ?? false;
-    ttuEnabled = cfg.ttuEnabled ?? true;
-    yatsuEnabled = cfg.yatsuEnabled ?? true;
-    yomiyasuEnabled = cfg.yomiyasuEnabled ?? true;
-    regexes = cfg.titleRegexes ?? [...DEFAULT_TITLE_REGEXES];
+    config = (await configStorage.getValue()) ?? {};
   }
 
-  /* ── Auto-Saving Logic ── */
-  async function persistSyncToggles() {
-    const cfg = (await configStorage.getValue()) as any;
-    cfg.readerAutoSave = readerAutoSave;
-    cfg.ttuAutoSave = readerAutoSave;
-    cfg.readerDirectSend = readerDirectSend;
-    cfg.ttuDirectSend = readerDirectSend;
-    cfg.hideUnavailableActions = hideUnavailableActions;
-    await configStorage.setValue(cfg);
-    onStatus("✓ Tracking Settings Saved");
+  /* The popup can add reader sites while this tab is open. */
+  const unwatch = configStorage.watch((value) => {
+    config = value ?? {};
+  });
+  onDestroy(unwatch);
+
+  async function save(patch: Record<string, unknown>, message: string) {
+    try {
+      await patchConfig(patch as ConfigPatch);
+      onStatus(message);
+    } catch (err) {
+      onStatus(`⚠ ${err instanceof Error ? err.message : err}`, true);
+    }
+    await load();
   }
 
-  async function persistToggle(key: string, value: boolean, msg: string) {
-    const cfg = (await configStorage.getValue()) as any;
-    await configStorage.setValue({ ...cfg, [key]: value });
-    onStatus(msg);
+  /* ── Workflow ── */
+  const setAutoSave = (on: boolean) =>
+    save({ readerAutoSave: on, ttuAutoSave: on }, "✓ Tracking Settings Saved");
+  const setDirectSend = (on: boolean) =>
+    save({ readerDirectSend: on, ttuDirectSend: on }, "✓ Tracking Settings Saved");
+
+  /* ── Readers and their sites ── */
+  const sitesOf = (reader: ReaderDescriptor) =>
+    (config.readerSites ?? []).filter((site) => site.readerId === reader.id).map((site) => site.host);
+
+  function toggleReader(reader: ReaderDescriptor, on: boolean) {
+    return save(readerEnabledPatch(reader, on, config), `✓ ${reader.name} tracking ${on ? "enabled" : "disabled"}`);
   }
 
-  // Handle click on card wrapper element
-  function handleCardClick(e: MouseEvent, targetMode: boolean) {
-    const target = e.target as HTMLElement;
-    // Let native checkboxes, inputs, and toggle tracks handle click events
-    if (
-      target.closest(".toggle") ||
-      target.tagName === "INPUT" ||
-      target.tagName === "BUTTON"
-    ) {
+  async function addSite(reader: ReaderDescriptor) {
+    const host = parseReaderHost(hostDrafts[reader.id] ?? "");
+    if (!host) {
+      onStatus("⚠ Enter a site address, for example reader.example.com", true);
       return;
     }
-    if (readerAutoSave !== targetMode) {
-      readerAutoSave = targetMode;
-      persistSyncToggles();
+    const previous = (config.readerSites ?? []).find((site) => site.host === host);
+    const reply = await bg({ action: "READER_SITE_SET", host, readerId: reader.id });
+    if (!reply.ok) {
+      onStatus(`⚠ ${reply.error}`, true);
+      return;
+    }
+    hostDrafts[reader.id] = "";
+    const moved = previous && previous.readerId !== reader.id ? findDescriptor(previous.readerId) : undefined;
+    onStatus(moved ? `✓ ${host} moved from ${moved.name}` : `✓ ${host} added. Reload its open pages.`);
+    await load();
+  }
+
+  async function removeSite(host: string) {
+    const reply = await bg({ action: "READER_SITE_SET", host, readerId: null });
+    if (!reply.ok) onStatus(`⚠ ${reply.error}`, true);
+    else onStatus(`✓ ${host} removed`);
+    await load();
+  }
+
+  /* Reading local files needs the browser's permission, in Chrome and in Firefox 153+. */
+  let fileAccess = $state<boolean>();
+  const checkFileAccess = async () => {
+    try {
+      fileAccess = await browser.extension?.isAllowedFileSchemeAccess?.();
+    } catch {
+      fileAccess = undefined;
+    }
+  };
+  void checkFileAccess();
+  window.addEventListener("focus", checkFileAccess);
+  onDestroy(() => window.removeEventListener("focus", checkFileAccess));
+
+  const ALLOW_FILES =
+    import.meta.env.BROWSER === "firefox"
+      ? "open about:addons, choose NihongoAutoTracker, then Permissions and data, and allow access to local files"
+      : "open chrome://extensions, choose Details for NihongoAutoTracker, and turn on \"Allow access to file URLs\"";
+
+  function siteHint(reader: ReaderDescriptor): string {
+    if (reader.id === "mokuro-html") {
+      const local =
+        fileAccess === false
+          ? `Local .html volumes need file access: ${ALLOW_FILES}.`
+          : "Local .html volumes are found on their own.";
+      return `${local} Add copies served by a website here.`;
+    }
+    return reader.hosts.length ? "Running your own copy? Add its address." : "Add the address of your server.";
+  }
+
+  /* ── Timer ── */
+  async function setNumber(event: Event, key: "readingIdlePauseMinutes" | "readingSpeedCharsPerHour", max: number, fallback: number) {
+    const input = event.currentTarget as HTMLInputElement;
+    const value = boundedInt(input.value, 0, max, fallback);
+    input.value = key === "readingSpeedCharsPerHour" && value === 0 ? "" : String(value);
+    await save({ [key]: value }, "✓ Saved");
+  }
+
+  /* ── Title rules ── */
+  const storedRules = async () => [...((await configStorage.getValue()).titleRegexes ?? DEFAULT_TITLE_REGEXES)];
+
+  function isValidRegex(source: string): boolean {
+    try {
+      new RegExp(source);
+      return true;
+    } catch {
+      onStatus("⚠ Invalid Regex Pattern", true);
+      return false;
     }
   }
 
   async function addRegex() {
-    if (!newDesc.trim() || !newRe.trim()) return;
-    try {
-      new RegExp(newRe);
-    } catch {
-      onStatus("⚠ Invalid Regex Pattern", true);
-      return;
-    }
-    const cfg = (await configStorage.getValue()) as any;
-    const current = cfg.titleRegexes ?? [...DEFAULT_TITLE_REGEXES];
-    await configStorage.setValue({
-      ...cfg,
-      titleRegexes: [...current, { desc: newDesc.trim(), re: newRe.trim() }],
-    });
+    if (!newDesc.trim() || !newRe.trim() || !isValidRegex(newRe.trim())) return;
+    const rules = await storedRules();
+    await save({ titleRegexes: [...rules, { desc: newDesc.trim(), re: newRe.trim() }] }, "✓ Regex Rule Added");
     newDesc = "";
     newRe = "";
-    await load();
-    onStatus("✓ Regex Rule Added");
   }
 
   async function removeRegex(idx: number) {
-    const cfg = (await configStorage.getValue()) as any;
-    const current = [...(cfg.titleRegexes ?? [...DEFAULT_TITLE_REGEXES])];
-    current.splice(idx, 1);
-    await configStorage.setValue({ ...cfg, titleRegexes: current });
-    await load();
-    onStatus("✓ Regex Rule Removed");
+    const rules = await storedRules();
+    const rule = rules[idx];
+    if (!rule) return;
+    if (!(await onConfirm("Delete rule", `Delete the title rule "${rule.desc}"?`))) return;
+    await save({ titleRegexes: rules.filter((_, i) => i !== idx) }, "✓ Regex Rule Removed");
   }
 
   async function moveRegex(idx: number, dir: number) {
-    const cfg = (await configStorage.getValue()) as any;
-    const current = [...(cfg.titleRegexes ?? [...DEFAULT_TITLE_REGEXES])];
-    if (idx + dir < 0 || idx + dir >= current.length) return;
-    [current[idx], current[idx + dir]] = [current[idx + dir], current[idx]];
-    await configStorage.setValue({ ...cfg, titleRegexes: current });
-    await load();
+    const rules = await storedRules();
+    if (idx + dir < 0 || idx + dir >= rules.length) return;
+    [rules[idx], rules[idx + dir]] = [rules[idx + dir], rules[idx]];
+    await save({ titleRegexes: rules }, "✓ Regex Rules Reordered");
   }
 
-  async function handleRegexEdit(
-    idx: number,
-    field: "desc" | "re",
-    val: string,
-  ) {
-    const cfg = (await configStorage.getValue()) as any;
-    const current = [...(cfg.titleRegexes ?? [...DEFAULT_TITLE_REGEXES])];
-    if (idx < 0 || idx >= current.length) return;
-    if (field === "re") {
-      try {
-        new RegExp(val);
-      } catch {
-        onStatus("⚠ Invalid Regex Pattern", true);
-        return;
-      }
+  async function editRegex(event: Event, idx: number, field: "desc" | "re") {
+    const input = event.currentTarget as HTMLInputElement;
+    const rules = await storedRules();
+    if (!rules[idx]) return;
+    if (field === "re" && !isValidRegex(input.value)) {
+      input.value = rules[idx].re;
+      return;
     }
-    current[idx] = { ...current[idx], [field]: val };
-    await configStorage.setValue({ ...cfg, titleRegexes: current });
-    await load();
-    onStatus("✓ Regex Rule Updated");
+    rules[idx] = { ...rules[idx], [field]: input.value };
+    await save({ titleRegexes: rules }, "✓ Regex Rule Updated");
   }
 
   async function reset() {
-    const cfg = (await configStorage.getValue()) as any;
-    await configStorage.setValue({
-      ...cfg,
-      readerAutoSave: true,
-      readerDirectSend: false,
-      hideUnavailableActions: false,
-      ttuEnabled: true,
-      yatsuEnabled: true,
-      yomiyasuEnabled: true,
-      titleRegexes: [...DEFAULT_TITLE_REGEXES],
-    });
-    await load();
-    onStatus("✓ Default Reader Settings Restored");
+    const ok = await onConfirm(
+      "Revert to Default",
+      "Restore the default reader settings and title rules? Your own title rules are deleted. Reader sites you added are kept.",
+    );
+    if (!ok) return;
+    await save(
+      {
+        readerAutoSave: true,
+        ttuAutoSave: true,
+        readerDirectSend: false,
+        ttuDirectSend: false,
+        hideUnavailableActions: false,
+        ttuEnabled: true,
+        yatsuEnabled: true,
+        yomiyasuEnabled: true,
+        readersEnabled: null,
+        readingIdlePauseMinutes: null,
+        readingSpeedCharsPerHour: null,
+        titleRegexes: [...DEFAULT_TITLE_REGEXES],
+      },
+      "✓ Default Reader Settings Restored",
+    );
   }
 
   load();
@@ -155,311 +214,182 @@
   applications. All settings auto-save.
 </p>
 
-<!-- Simplified and Visual Tracking Workflow Selection -->
-<div class="field" style="margin-top: 24px; margin-bottom: 24px;">
-  <span class="label">Synchronisation Workflow</span>
-  <div
-    style="display: flex; flex-direction: column; gap: 12px; margin-top: 8px;"
-  >
-    <!-- Option 1: Background Auto-Sync Card -->
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <div
-      class="thresh-opt"
-      class:selected={readerAutoSave}
-      onclick={(e) => handleCardClick(e, true)}
-      style="display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; text-align: left; gap: 10px; padding: 14px 18px; cursor: pointer; background: var(--color-surface-alt); border: 1px solid var(--color-border); border-radius: 6px;"
-    >
-      <label
-        style="display: flex; align-items: center; gap: 10px; cursor: pointer; width: 100%;"
-      >
-        <input
-          type="radio"
-          name="sync-workflow-mode"
-          checked={readerAutoSave}
-          onchange={() => {
-            readerAutoSave = true;
-            persistSyncToggles();
-          }}
-          style="cursor: pointer; width: 15px; height: 15px;"
-        />
-        <strong style="color: var(--color-text); font-size: 13px;"
-          >Background Auto-Sync</strong
-        >
-      </label>
-      <span
-        style="font-size: 12px; color: var(--color-text-muted); margin-left: 25px; line-height: 1.45; display: block;"
-      >
+<fieldset class="workflow">
+  <legend class="label">Synchronisation Workflow</legend>
+  <label class="workflow-card" class:selected={readerAutoSave}>
+    <input type="radio" name="sync-workflow-mode" checked={readerAutoSave} onchange={() => setAutoSave(true)} />
+    <span>
+      <strong>Background Auto-Sync</strong>
+      <span class="workflow-desc">
         Automatically record reading sessions to your local pending queue in the
         background. Because session progress is tracked automatically, the
-        manual Save & Queue button is disabled on your reader dashboard.
+        manual Save &amp; Queue button is disabled on your reader dashboard.
       </span>
-    </div>
-
-    <!-- Option 2: Pure Manual Logging Card -->
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <div
-      class="thresh-opt"
-      class:selected={!readerAutoSave}
-      onclick={(e) => handleCardClick(e, false)}
-      style="display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; text-align: left; gap: 8px; padding: 14px 18px; cursor: pointer; background: var(--color-surface-alt); border: 1px solid var(--color-border); border-radius: 6px;"
-    >
-      <label
-        style="display: flex; align-items: center; gap: 10px; cursor: pointer; width: 100%;"
-      >
-        <input
-          type="radio"
-          name="sync-workflow-mode"
-          checked={!readerAutoSave}
-          onchange={() => {
-            readerAutoSave = false;
-            persistSyncToggles();
-          }}
-          style="cursor: pointer; width: 15px; height: 15px;"
-        />
-        <strong style="color: var(--color-text); font-size: 13px;"
-          >Manual Sync Only</strong
-        >
-      </label>
-      <span
-        style="font-size: 12px; color: var(--color-text-muted); margin-left: 25px; line-height: 1.45; display: block;"
-      >
+    </span>
+  </label>
+  <label class="workflow-card" class:selected={!readerAutoSave}>
+    <input type="radio" name="sync-workflow-mode" checked={!readerAutoSave} onchange={() => setAutoSave(false)} />
+    <span>
+      <strong>Manual Sync Only</strong>
+      <span class="workflow-desc">
         Background tracking is completely disabled. Progression is only recorded
-        and added to your pending queue when you click the Save & Queue button
-        on your reader dashboard.
+        and added to your pending queue when you click the Save &amp; Queue
+        button on your reader dashboard.
       </span>
-    </div>
-  </div>
-</div>
+    </span>
+  </label>
+</fieldset>
 
-<!-- Dashboard Actions & Shortcuts Section -->
-<div class="sub-head"><h3>Dashboard Actions & Shortcuts</h3></div>
-<p class="hint" style="margin-top: 0; margin-bottom: 20px;">
-  Customise the behavior of the manual shortcuts in your reader dashboard.
-</p>
+<div class="sub-head"><h3>Dashboard Actions &amp; Shortcuts</h3></div>
+<p class="hint">Customise the behavior of the manual shortcuts in your reader dashboard.</p>
 
-<div class="field" style="margin-bottom: 16px;">
-  <label class="toggle" style="gap: 12px;">
-    <input
-      type="checkbox"
-      id="direct-send-sub-toggle"
-      class="toggle-chk"
-      bind:checked={readerDirectSend}
-      onchange={persistSyncToggles}
-    />
+<div class="field">
+  <label class="toggle">
+    <input type="checkbox" class="toggle-chk" checked={readerDirectSend} onchange={(e) => setDirectSend(e.currentTarget.checked)} />
     <span class="toggle-track"><span class="toggle-thumb"></span></span>
-    <div>
-      <strong style="font-size: 12px;"
-        >Enable Direct Send shortcut button</strong
-      >
-      <div
-        style="font-size: 11px; color: var(--color-text-muted); margin-top: 2px; line-height: 1.35;"
-      >
+    <span class="toggle-text">Enable Direct Send shortcut button
+      <span class="toggle-desc">
         Adds a Direct Send button (paper airplane icon) inside your reader
         dashboard. When a book is linked on AniList, click it to instantly send
         your session directly to NihongoTracker and clear it from your pending
         queue.
-      </div>
-    </div>
+      </span>
+    </span>
   </label>
 </div>
 
-<div class="field" style="margin-bottom: 24px;">
-  <label class="toggle" style="gap: 12px;">
+<div class="field">
+  <label class="toggle">
     <input
       type="checkbox"
-      id="hide-unavailable-toggle"
       class="toggle-chk"
-      bind:checked={hideUnavailableActions}
-      onchange={persistSyncToggles}
+      checked={config.hideUnavailableActions ?? false}
+      onchange={(e) => save({ hideUnavailableActions: e.currentTarget.checked }, "✓ Tracking Settings Saved")}
     />
     <span class="toggle-track"><span class="toggle-thumb"></span></span>
-    <div>
-      <strong style="font-size: 12px;"
-        >Hide unavailable dashboard actions</strong
-      >
-      <div
-        style="font-size: 11px; color: var(--color-text-muted); margin-top: 2px; line-height: 1.35;"
-      >
-        Hides the Save & Queue or Direct Send buttons from your reader toolbar
+    <span class="toggle-text">Hide unavailable dashboard actions
+      <span class="toggle-desc">
+        Hides the Save &amp; Queue or Direct Send buttons from your reader toolbar
         when they are unavailable, rather than showing them as disabled.
-      </div>
-    </div>
+      </span>
+    </span>
   </label>
 </div>
 
-<!-- Individual Site Enable Toggles with Labeled Choices -->
 <div class="sub-head"><h3>Supported Reading Platforms</h3></div>
 
-<!-- TTU -->
-<div class="reader-card">
-  <div class="reader-card-left" style="padding: 2px 0;">
-    <span class="reader-card-name">TTU Reader (reader.ttsu.app)</span>
-    {#if ttuEnabled}
-      <span
-        style="font-size: 11px; color: var(--color-success); font-weight: bold; margin-top: 3px; display: block;"
-        >Tracking Enabled (overlay timer & dashboard icons active)</span
-      >
-    {:else}
-      <span
-        style="font-size: 11px; color: var(--color-text-muted); margin-top: 3px; display: block;"
-        >Tracking Disabled (entirely ignored)</span
-      >
+{#each READERS as reader (reader.id)}
+  {@const on = readerEnabled(reader, config)}
+  <div class="reader-card">
+    <div class="reader-head">
+      <div class="reader-card-left">
+        <span class="reader-card-name">{reader.name}</span>
+        {#if reader.hosts.length}
+          <span class="reader-card-url">{reader.hosts.join(", ")}</span>
+        {/if}
+      </div>
+      <label class="toggle">
+        <input
+          type="checkbox"
+          class="toggle-chk"
+          checked={on}
+          aria-label="Track {reader.name}"
+          onchange={(e) => toggleReader(reader, e.currentTarget.checked)}
+        />
+        <span class="toggle-track"><span class="toggle-thumb"></span></span>
+        <span class="reader-state" class:on>{on ? "Tracking" : "Ignored"}</span>
+      </label>
+    </div>
+
+    {#if reader.selfHosted}
+      <div class="reader-sites">
+        {#each sitesOf(reader) as host (host)}
+          <div class="site-item">
+            <span class="site-item-host">{host}</span>
+            <button type="button" class="site-remove" onclick={() => removeSite(host)} aria-label="Remove {host}">×</button>
+          </div>
+        {/each}
+        <div class="add-site-row">
+          <input
+            type="text"
+            class="input"
+            placeholder="reader.example.com"
+            aria-label="Add a site running {reader.name}"
+            bind:value={hostDrafts[reader.id]}
+            onkeydown={(e) => e.key === "Enter" && !e.isComposing && addSite(reader)}
+          />
+          <button type="button" class="btn btn-ghost btn-sm" onclick={() => addSite(reader)}>Add</button>
+        </div>
+        <span class="reader-hint">{siteHint(reader)}</span>
+      </div>
     {/if}
   </div>
-  <label class="toggle">
-    <span
-      style="font-size: 11px; color: var(--color-text-muted); margin-right: 4px;"
-      >Active</span
-    >
-    <input
-      type="checkbox"
-      id="ttu-enabled"
-      class="toggle-chk"
-      checked={ttuEnabled}
-      onchange={(e) => {
-        ttuEnabled = (e.target as HTMLInputElement).checked;
-        persistToggle(
-          "ttuEnabled",
-          ttuEnabled,
-          ttuEnabled ? "✓ TTU tracking enabled" : "✓ TTU tracking disabled",
-        );
-      }}
-    />
-    <span class="toggle-track"><span class="toggle-thumb"></span></span>
-  </label>
+{/each}
+
+<div class="sub-head"><h3>Reading Timer</h3></div>
+
+<div class="field">
+  <label class="label" for="reading-idle">Pause after minutes without input</label>
+  <input
+    id="reading-idle"
+    class="input number"
+    type="number"
+    min="0"
+    max="240"
+    value={config.readingIdlePauseMinutes ?? IDLE_DEFAULT}
+    onchange={(e) => setNumber(e, "readingIdlePauseMinutes", 240, IDLE_DEFAULT)}
+  />
+  <p class="hint">Scrolling, clicking or turning a page resumes it. 0 never pauses.</p>
 </div>
 
-<!-- Yatsu -->
-<div class="reader-card">
-  <div class="reader-card-left" style="padding: 2px 0;">
-    <span class="reader-card-name">Yatsu Reader (app.yatsu.moe)</span>
-    {#if yatsuEnabled}
-      <span
-        style="font-size: 11px; color: var(--color-success); font-weight: bold; margin-top: 3px; display: block;"
-        >Tracking Enabled (overlay timer & dashboard icons active)</span
-      >
-    {:else}
-      <span
-        style="font-size: 11px; color: var(--color-text-muted); margin-top: 3px; display: block;"
-        >Tracking Disabled (entirely ignored)</span
-      >
-    {/if}
-  </div>
-  <label class="toggle">
-    <span
-      style="font-size: 11px; color: var(--color-text-muted); margin-right: 4px;"
-      >Active</span
-    >
-    <input
-      type="checkbox"
-      id="yatsu-enabled"
-      class="toggle-chk"
-      checked={yatsuEnabled}
-      onchange={(e) => {
-        yatsuEnabled = (e.target as HTMLInputElement).checked;
-        persistToggle(
-          "yatsuEnabled",
-          yatsuEnabled,
-          yatsuEnabled
-            ? "✓ Yatsu tracking enabled"
-            : "✓ Yatsu tracking disabled",
-        );
-      }}
-    />
-    <span class="toggle-track"><span class="toggle-thumb"></span></span>
-  </label>
-</div>
-
-<!-- YomiYasu (Host domain address hidden completely) -->
-<div class="reader-card" style="margin-bottom: 0;">
-  <div class="reader-card-left" style="padding: 2px 0;">
-    <span class="reader-card-name">YomiYasu Reader</span>
-    {#if yomiyasuEnabled}
-      <span
-        style="font-size: 11px; color: var(--color-success); font-weight: bold; margin-top: 3px; display: block;"
-        >Tracking Enabled (overlay timer & dashboard icons active)</span
-      >
-    {:else}
-      <span
-        style="font-size: 11px; color: var(--color-text-muted); margin-top: 3px; display: block;"
-        >Tracking Disabled (entirely ignored)</span
-      >
-    {/if}
-  </div>
-  <label class="toggle">
-    <span
-      style="font-size: 11px; color: var(--color-text-muted); margin-right: 4px;"
-      >Active</span
-    >
-    <input
-      type="checkbox"
-      id="yomiyasu-enabled"
-      class="toggle-chk"
-      checked={yomiyasuEnabled}
-      onchange={(e) => {
-        yomiyasuEnabled = (e.target as HTMLInputElement).checked;
-        persistToggle(
-          "yomiyasuEnabled",
-          yomiyasuEnabled,
-          yomiyasuEnabled
-            ? "✓ YomiYasu tracking enabled"
-            : "✓ YomiYasu tracking disabled",
-        );
-      }}
-    />
-    <span class="toggle-track"><span class="toggle-thumb"></span></span>
-  </label>
+<div class="field">
+  <label class="label" for="reading-speed">Reading speed (characters per hour)</label>
+  <input
+    id="reading-speed"
+    class="input number"
+    type="number"
+    min="0"
+    max="100000"
+    step="500"
+    placeholder="Automatic"
+    value={config.readingSpeedCharsPerHour || ""}
+    onchange={(e) => setNumber(e, "readingSpeedCharsPerHour", 100000, 0)}
+  />
+  <p class="hint">
+    Used to estimate reading time. Left empty, it comes from your last 30 days of
+    stats, or {DEFAULT_CHARS_PER_HOUR.toLocaleString("en-US")} without any.
+  </p>
 </div>
 
 <!-- Regex Rules -->
-<div class="sites-group" style="margin-top: 24px; margin-bottom: 8px;">
-  <div
+<div class="sites-group rules">
+  <button
+    type="button"
     class="sites-toggle-head"
     class:open={regexOpen}
-    role="button"
-    tabindex="0"
+    aria-expanded={regexOpen}
     onclick={() => (regexOpen = !regexOpen)}
-    onkeydown={(e) => e.key === "Enter" && (regexOpen = !regexOpen)}
   >
-    <div class="sites-head-left">
-      <span class="sites-head-label" style="color: var(--color-accent);"
-        >Title/Volume Parsing Regex Rules</span
-      >
-    </div>
-    <span class="sites-chevron"
-      ><svg viewBox="0 0 12 8"><polyline points="1,1 6,7 11,1" /></svg></span
-    >
-  </div>
+    <span class="sites-head-left">
+      <span class="sites-head-label rules-label">Title/Volume Parsing Regex Rules</span>
+    </span>
+    <span class="sites-chevron"><svg viewBox="0 0 12 8" aria-hidden="true"><polyline points="1,1 6,7 11,1" /></svg></span>
+  </button>
   {#if regexOpen}
-    <div class="sites-body open" id="regex-body" style="padding: 12px;">
-      <p class="hint" style="margin-top:0; margin-bottom:12px;">
-        <strong style="color:var(--color-text)">Order Matters!</strong> Rules
-        are evaluated from top to bottom. The first regex that successfully
-        matches will be used. Put highly specific edge cases at the top, and
-        broad generic cases at the bottom. Use capture group 1
-        <code>(.*?)</code>
-        to extract the Title, and group 2 <code>(\d+)</code> to extract the Volume.
+    <div class="sites-body open">
+      <p class="hint">
+        <strong>Order Matters!</strong> Rules are evaluated from top to bottom. The
+        first regex that successfully matches will be used. Put highly specific
+        edge cases at the top, and broad generic cases at the bottom. Use capture
+        group 1 <code>(.*?)</code> to extract the Title, and group 2
+        <code>(\d+)</code> to extract the Volume.
       </p>
-      <div
-        class="site-list"
-        id="regex-list"
-        style="display: flex; flex-direction: column; gap: 12px; margin-bottom: 16px;"
-      >
+      <div class="site-list regex-list">
         {#each regexes as rule, i}
           <div class="regex-item">
             <div class="regex-arrows">
-              <button
-                class="arrow-btn"
-                disabled={i === 0}
-                onclick={() => moveRegex(i, -1)}>▲</button
-              >
-              <button
-                class="arrow-btn"
-                disabled={i === regexes.length - 1}
-                onclick={() => moveRegex(i, 1)}>▼</button
-              >
+              <button type="button" class="arrow-btn" disabled={i === 0} onclick={() => moveRegex(i, -1)} aria-label="Move rule up">▲</button>
+              <button type="button" class="arrow-btn" disabled={i === regexes.length - 1} onclick={() => moveRegex(i, 1)} aria-label="Move rule down">▼</button>
             </div>
             <div class="regex-body-inner">
               <div class="regex-row">
@@ -468,12 +398,7 @@
                   type="text"
                   class="regex-input-val"
                   value={rule.desc}
-                  onchange={(e) =>
-                    handleRegexEdit(
-                      i,
-                      "desc",
-                      (e.target as HTMLInputElement).value,
-                    )}
+                  onchange={(e) => editRegex(e, i, "desc")}
                   aria-label="Regex description"
                 />
               </div>
@@ -482,82 +407,137 @@
                 <input
                   type="text"
                   class="regex-input-val mono"
-                  style="font-family: var(--font-mono);"
                   value={rule.re}
-                  onchange={(e) =>
-                    handleRegexEdit(
-                      i,
-                      "re",
-                      (e.target as HTMLInputElement).value,
-                    )}
+                  onchange={(e) => editRegex(e, i, "re")}
                   aria-label="Regex pattern"
                 />
               </div>
             </div>
-            <button class="regex-remove" onclick={() => removeRegex(i)}
-              >×</button
-            >
+            <button type="button" class="regex-remove" onclick={() => removeRegex(i)} aria-label="Delete rule">×</button>
           </div>
         {/each}
       </div>
-      <div
-        style="display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--color-border); padding-top: 16px;"
-      >
-        <input
-          type="text"
-          id="regex-desc-input"
-          class="input"
-          placeholder="Description (e.g., specific publisher or naming format)"
-          style="padding: 8px 12px;"
-          bind:value={newDesc}
-        />
-        <div style="display: flex; gap: 8px;">
-          <input
-            type="text"
-            id="regex-val-input"
-            class="input"
-            placeholder="Regex e.g. ^(.*?)\s+(\d+)$"
-            style="font-family: var(--font-mono); flex: 1; padding: 8px 12px;"
-            bind:value={newRe}
-          />
-          <button
-            id="regex-add"
-            class="btn btn-amber btn-sm"
-            style="white-space: nowrap; padding: 0 16px;"
-            onclick={addRegex}>Add Rule</button
-          >
+      <div class="regex-add">
+        <input type="text" class="input" placeholder="Description (e.g., specific publisher or naming format)" aria-label="New rule description" bind:value={newDesc} />
+        <div class="add-site-row">
+          <input type="text" class="input" placeholder="Regex e.g. ^(.*?)\s+(\d+)$" aria-label="New rule pattern" bind:value={newRe} />
+          <button type="button" class="btn btn-amber btn-sm" onclick={addRegex}>Add Rule</button>
         </div>
       </div>
     </div>
   {/if}
 </div>
 
-<div style="display:flex; gap:10px; margin-top: 24px;">
-  <button id="reset-readers-btn" class="btn btn-ghost" onclick={reset}
-    >Revert to Default</button
-  >
+<div class="settings-footer">
+  <button type="button" class="btn btn-ghost" onclick={reset}>Revert to Default</button>
 </div>
 
 <style>
-  /* Selection card styling overrides */
-  .thresh-opt {
-    transition:
-      border-color 0.15s,
-      background 0.15s;
+  .workflow {
+    border: none;
+    padding: 0;
+    margin: 0 0 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
   }
-  .thresh-opt.selected {
-    border-color: color-mix(
-      in srgb,
-      var(--color-accent) 45%,
-      transparent
-    ) !important;
-    background: color-mix(
-      in srgb,
-      var(--color-accent) 3%,
-      transparent
-    ) !important;
+  .workflow legend {
+    padding: 0;
+  }
+  .workflow-card {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 14px 18px;
+    background: var(--color-surface-alt);
+    border: 1px solid var(--color-border);
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .workflow-card.selected {
+    border-color: color-mix(in srgb, var(--color-accent) 45%, transparent);
+    background: color-mix(in srgb, var(--color-accent) 3%, transparent);
+  }
+  .workflow-card input {
+    margin: 2px 0 0;
+    accent-color: var(--color-accent);
+  }
+  .workflow-card strong {
+    display: block;
+    font-size: 13px;
+    color: var(--color-text);
+  }
+  .workflow-desc {
+    display: block;
+    margin-top: 6px;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--color-text-muted);
   }
 
+  .reader-card {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .reader-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .reader-state {
+    min-width: 56px;
+    font-size: 11px;
+    color: var(--color-text-muted);
+  }
+  .reader-state.on {
+    color: var(--color-success);
+    font-weight: 600;
+  }
+  .reader-sites {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .reader-hint {
+    font-size: 11px;
+    color: var(--color-text-muted);
+  }
+  .site-remove {
+    background: none;
+    border: none;
+    padding: 0 4px;
+    color: var(--color-text-muted);
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .site-remove:hover {
+    color: var(--color-error);
+  }
+  .input.number {
+    max-width: 180px;
+  }
+
+  .rules {
+    margin-top: 24px;
+  }
+  .rules-label {
+    color: var(--color-accent);
+  }
+  .rules .sites-body {
+    padding: 12px;
+  }
+  .rules .hint {
+    margin-bottom: 12px;
+  }
+  .rules .hint strong {
+    color: var(--color-text);
+  }
+  .regex-list {
+    gap: 12px;
+    margin-bottom: 16px;
+  }
   .regex-item {
     display: flex;
     align-items: stretch;
@@ -620,10 +600,12 @@
       background 0.15s,
       border-color 0.15s;
   }
-  .regex-input-val:hover,
-  .regex-input-val:focus {
+  .regex-input-val:hover {
     border-color: var(--color-border);
     background: rgba(255, 255, 255, 0.02);
+  }
+  .regex-input-val:focus {
+    border-color: var(--color-accent);
   }
   .regex-input-val.mono {
     color: var(--color-accent);
@@ -639,5 +621,12 @@
     border-left: 1px dashed var(--color-border);
     display: flex;
     align-items: center;
+  }
+  .regex-add {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    border-top: 1px solid var(--color-border);
+    padding-top: 16px;
   }
 </style>

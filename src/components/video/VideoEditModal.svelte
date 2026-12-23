@@ -7,41 +7,76 @@
 
   import { localTodayISODate, dateInputToISO } from "@/lib/utils/time";
   import { DYNAMIC_LOGO_SVG } from "@/lib/ui/themes";
+  import type { VideoModalActions, VideoModalData } from "@/lib/ui/video-modal";
+  import { defaultLogMinutes, fullVideoMinutes, parseMinutes } from "./log-form";
 
   // Reactive svelte 5 properties
-  let { data, onConfirm, onClose } = $props();
+  let {
+    data,
+    actions,
+    onClose,
+  }: {
+    data: VideoModalData;
+    actions: VideoModalActions;
+    onClose: (submitted: boolean) => void;
+  } = $props();
 
   let videoTitle = $state("");
-  let totalMinutes = $state(1);
+  let minutes = $state<number | null>(1);
+  /** The field was changed by hand: it no longer follows the checkbox. */
+  let edited = $state(false);
   let todayDate = $state(localTodayISODate());
-  let clearSessions = $state(false);
+  let clearEarlier = $state(true);
+  let showTotal = $state(true);
+  let rule = $state<VideoModalData["channelRule"]>(undefined);
   let isLogging = $state(false);
+
+  let fullMinutes = $derived(fullVideoMinutes(data.durationSecs, data.isLive));
+  let validMinutes = $derived(parseMinutes(minutes));
 
   // Sync prop initial values cleanly inside an effect closure to eliminate compiler warnings
   $effect(() => {
     videoTitle = data.videoTitle;
-    totalMinutes = Math.max(1, Math.round(data.videoDurationSecs / 60));
+    showTotal = data.showTotal;
+    rule = data.channelRule;
   });
 
-  function spinUp() {
-    totalMinutes += 1;
+  $effect(() => {
+    if (!edited) minutes = defaultLogMinutes(data.sessionSecs, data.earlierSecs, clearEarlier);
+  });
+
+  function setMinutes(value: number) {
+    edited = true;
+    minutes = Math.max(1, value);
   }
 
-  function spinDown() {
-    totalMinutes = Math.max(1, totalMinutes - 1);
+  function useFullVideo(e: Event) {
+    if (e.isTrusted && fullMinutes !== null) setMinutes(fullMinutes);
   }
 
-  async function handleSubmit() {
+  function setShowTotal(e: Event, value: boolean) {
+    if (!e.isTrusted) return;
+    showTotal = value;
+    actions.onToggleShowTotal(value);
+  }
+
+  async function setRule(e: Event, value: "always" | "never") {
+    if (!e.isTrusted || !actions.onChannelRule) return;
+    const next = rule === value ? undefined : value;
+    if (await actions.onChannelRule(next ?? null)) rule = next;
+  }
+
+  async function handleSubmit(e: Event) {
+    if (!e.isTrusted || isLogging || validMinutes === null) return;
     isLogging = true;
-    const dateIso = todayDate ? dateInputToISO(todayDate) : new Date().toISOString();
-    await onConfirm({
-      title: data.channelName,
-      desc: videoTitle,
-      time: totalMinutes,
-      date: dateIso,
-      clearSessions
+    const done = await actions.onConfirm({
+      title: videoTitle.trim() || data.videoTitle,
+      minutes: validMinutes,
+      date: todayDate ? dateInputToISO(todayDate) : new Date().toISOString(),
+      clearEarlier: data.earlierSecs > 0 && clearEarlier,
     });
-    onClose(true);
+    if (done) onClose(true);
+    else isLogging = false;
   }
 </script>
 
@@ -58,12 +93,21 @@
     </div>
   </div>
 
-  <div style="display:flex; justify-content:flex-start; gap:10px; font-size:10px; font-weight:bold; margin-bottom:16px;">
-    <span style="color:var(--color-text-muted);">DISPLAY:</span>
-    <button class="nt-link-btn" class:active={!data.showTotal} onclick={() => data.onToggleShowTotal(false)}>Session Only</button>
+  <div class="nt-link-row">
+    <span>DISPLAY:</span>
+    <button type="button" class="nt-link-btn" class:active={!showTotal} aria-pressed={!showTotal} onclick={(e) => setShowTotal(e, false)}>Session Only</button>
     <span style="color:var(--color-border-hover);">|</span>
-    <button class="nt-link-btn" class:active={data.showTotal} onclick={() => data.onToggleShowTotal(true)}>Session / Total</button>
+    <button type="button" class="nt-link-btn" class:active={showTotal} aria-pressed={showTotal} onclick={(e) => setShowTotal(e, true)}>Session / Total</button>
   </div>
+
+  {#if data.channelName && actions.onChannelRule}
+    <div class="nt-link-row">
+      <span>CHANNEL:</span>
+      <button type="button" class="nt-link-btn" class:active={rule === "always"} aria-pressed={rule === "always"} onclick={(e) => setRule(e, "always")}>Always track</button>
+      <span style="color:var(--color-border-hover);">|</span>
+      <button type="button" class="nt-link-btn" class:active={rule === "never"} aria-pressed={rule === "never"} onclick={(e) => setRule(e, "never")}>Never track</button>
+    </div>
+  {/if}
 
   <div class="nt-form-group">
     <div style="display:flex; justify-content:space-between; align-items:flex-end;">
@@ -79,16 +123,19 @@
     <div class="nt-form-group">
       <label for="nt-time-input">MINUTES</label>
       <div class="nt-number-wrapper">
-        <input type="number" id="nt-time-input" bind:value={totalMinutes} min="1" />
+        <input type="number" id="nt-time-input" bind:value={minutes} min="1" oninput={() => (edited = true)} />
         <div class="nt-spin-btns">
-          <button type="button" id="nt-spin-up" onclick={spinUp} aria-label="Increment minutes">
+          <button type="button" id="nt-spin-up" onclick={() => setMinutes((validMinutes ?? 0) + 1)} aria-label="Increment minutes">
             <svg width="10" height="6" viewBox="0 0 10 6" fill="none"><path d="M1 5L5 1L9 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
-          <button type="button" id="nt-spin-down" onclick={spinDown} aria-label="Decrement minutes">
+          <button type="button" id="nt-spin-down" onclick={() => setMinutes((validMinutes ?? 2) - 1)} aria-label="Decrement minutes">
             <svg width="10" height="6" viewBox="0 0 10 6" fill="none"><path d="M1 1L5 5L9 1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
         </div>
       </div>
+      {#if fullMinutes !== null}
+        <button type="button" class="nt-link-btn" style="align-self:flex-start;" onclick={useFullVideo}>Full video ({fullMinutes} min)</button>
+      {/if}
     </div>
     <div class="nt-form-group">
       <label for="nt-date-input">DATE</label>
@@ -96,14 +143,22 @@
     </div>
   </div>
 
-  <div class="nt-modal-opt">
-    <input type="checkbox" id="nt-clear-sessions" class="nt-pl-chk" bind:checked={clearSessions} />
-    <label for="nt-clear-sessions">Clear sessions with this log</label>
-  </div>
+  {#if data.earlierSecs > 0}
+    <div class="nt-modal-opt">
+      <input
+        type="checkbox"
+        id="nt-clear-sessions"
+        class="nt-pl-chk"
+        checked={clearEarlier}
+        onchange={(e) => { if (e.isTrusted) clearEarlier = e.currentTarget.checked; }}
+      />
+      <label for="nt-clear-sessions">Also clear earlier sessions ({defaultLogMinutes(data.earlierSecs, 0, false)} min)</label>
+    </div>
+  {/if}
 
   <div class="nt-modal-footer">
-    <button id="nt-modal-cancel" onclick={() => onClose(false)} disabled={isLogging}>Cancel</button>
-    <button id="nt-modal-submit" class="nt-btn-amber" onclick={handleSubmit} disabled={isLogging}>
+    <button type="button" id="nt-modal-cancel" onclick={() => onClose(false)} disabled={isLogging}>Cancel</button>
+    <button type="button" id="nt-modal-submit" class="nt-btn-amber" onclick={handleSubmit} disabled={isLogging || validMinutes === null}>
       {isLogging ? 'Logging...' : 'Log Video'}
     </button>
   </div>

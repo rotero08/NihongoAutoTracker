@@ -17,6 +17,9 @@
         DEFAULT_CUSTOM_COLORS,
     } from "@/lib/ui/themes";
     import { THEME_CACHE_KEY, FONT_CACHE_KEY } from "@/lib/constants";
+    import { patchConfig } from "@/lib/api/nihongotracker";
+    import type { ConfigPatch } from "@/lib/messaging/protocol";
+    import { isSafeCssColor } from "@/lib/utils/color";
 
     const browser: any =
       typeof (globalThis as any).browser !== "undefined"
@@ -74,6 +77,17 @@
 
     function isCustomThemeId(id: string): boolean {
         return id === "custom" || id.startsWith("custom_");
+    }
+
+    /** Save theme settings through the background; `undefined` removes a key. */
+    async function saveConfig(changes: Record<string, unknown>) {
+        const patch = Object.fromEntries(Object.entries(changes).map(([key, value]) => [key, value ?? null]));
+        try {
+            await patchConfig(patch as ConfigPatch);
+        } catch (err) {
+            onStatus(`⚠ ${err instanceof Error ? err.message : err}`, true);
+            throw err;
+        }
     }
 
     function cloneColors(colors: Record<string, string>): Record<string, string> {
@@ -376,7 +390,7 @@
         return true;
     }
 
-    function createNewCustomTheme(): string {
+    function createNewCustomTheme(context: string): string {
         const newId = "custom_" + Date.now();
         const defaultColors = getThemeColors(selectedTheme);
 
@@ -385,7 +399,8 @@
         triedSavingEmptyName[newId] = false;
         themeSessionColors[newId] = { ...defaultColors };
         themeSessionNames[newId] = "";
-        isCollapsed["global"] = false;
+        for (const key of Object.keys(isCollapsed)) isCollapsed[key] = true;
+        isCollapsed[context] = false;
 
         return newId;
     }
@@ -401,6 +416,11 @@
         const draftColors = themeDraftColors[themeId] || {
             ...DEFAULT_CUSTOM_COLORS,
         };
+        const invalid = Object.entries(draftColors).filter(([, value]) => !isSafeCssColor(value));
+        if (invalid.length > 0) {
+            onStatus(`❌ Not a colour: ${invalid.map(([key]) => key).join(", ")}`, true);
+            return;
+        }
 
         const exists = customThemes.some((t) => t.id === themeId);
         if (exists) {
@@ -423,7 +443,7 @@
             customThemes = [...customThemes, newTheme];
         }
 
-        const cfg = (await configStorage.getValue()) as any;
+        const cfg: Record<string, unknown> = {};
         cfg.customThemes = $state.snapshot(customThemes);
 
         if (selectedTheme === themeId) {
@@ -448,7 +468,7 @@
             cfg.yomiyasuCustomColors = { ...draftColors };
         }
 
-        await configStorage.setValue(cfg);
+        await saveConfig(cfg);
 
         themeDraftColors[themeId] = { ...draftColors };
         themeDraftNames[themeId] = draftName;
@@ -511,7 +531,7 @@
 
         customThemes = customThemes.filter((t) => t.id !== themeId);
 
-        const cfg = (await configStorage.getValue()) as any;
+        const cfg: Record<string, unknown> = {};
 
         if (selectedTheme === themeId) {
             let fallbackTheme = previousTheme;
@@ -576,7 +596,7 @@
         }
 
         cfg.customThemes = $state.snapshot(customThemes);
-        await configStorage.setValue(cfg);
+        await saveConfig(cfg);
 
         clearThemeDraft(themeId);
 
@@ -727,7 +747,7 @@
 
         if (themeName === "add-custom") {
             previousTheme = selectedTheme;
-            const newId = createNewCustomTheme();
+            const newId = createNewCustomTheme("global");
             themeName = newId;
         } else if (themeName !== selectedTheme) {
             previousTheme = selectedTheme;
@@ -737,12 +757,12 @@
         if (isCustomThemeId(themeName)) {
             const currentTheme = customThemes.find((t) => t.id === themeName);
             if (currentTheme) {
-                const cfg = (await configStorage.getValue()) as any;
-                cfg.theme = themeName;
-                cfg.selectedThemeId = themeName;
-                cfg.customColors = { ...currentTheme.colors };
-                cfg.customThemes = $state.snapshot(customThemes);
-                await configStorage.setValue(cfg);
+                await saveConfig({
+                    theme: themeName,
+                    selectedThemeId: themeName,
+                    customColors: { ...currentTheme.colors },
+                    customThemes: $state.snapshot(customThemes),
+                });
                 applyThemeToDocument(
                     "dark-amber",
                     selectedFont,
@@ -760,12 +780,12 @@
                 onStatus("Custom draft active. Save inside preview to apply.");
             }
         } else {
-            const cfg = (await configStorage.getValue()) as any;
-            cfg.theme = themeName;
-            cfg.selectedThemeId = undefined;
-            cfg.customColors = undefined;
-            cfg.customThemes = $state.snapshot(customThemes);
-            await configStorage.setValue(cfg);
+            await saveConfig({
+                theme: themeName,
+                selectedThemeId: undefined,
+                customColors: undefined,
+                customThemes: $state.snapshot(customThemes),
+            });
             lastActivePresetTheme = themeName;
             applyThemeToDocument(themeName, selectedFont, undefined, {
                 useStaticInPageLogo,
@@ -776,9 +796,7 @@
 
     async function saveFont(fontName: string) {
         selectedFont = fontName;
-        const cfg = (await configStorage.getValue()) as any;
-        cfg.customThemes = $state.snapshot(customThemes);
-        await configStorage.setValue({ ...cfg, font: fontName });
+        await saveConfig({ font: fontName, customThemes: $state.snapshot(customThemes) });
         if (isCustomThemeId(selectedTheme)) {
             const activeCustomTheme = customThemes.find(
                 (t) => t.id === selectedTheme,
@@ -844,7 +862,7 @@
         }
 
         if (themeName === "add-custom") {
-            const newId = createNewCustomTheme();
+            const newId = createNewCustomTheme(reader);
             themeName = newId;
         }
 
@@ -868,7 +886,7 @@
 
         const currentTheme = customThemes.find((t) => t.id === themeName);
         if (!isCustomThemeId(themeName) || currentTheme) {
-            const cfg = (await configStorage.getValue()) as any;
+            const cfg: Record<string, unknown> = {};
             if (isCustomThemeId(themeName)) {
                 cfg[`${reader}ThemeOverride`] = themeName;
                 cfg[`${reader}ThemeOverrideId`] = themeName;
@@ -882,7 +900,7 @@
             }
 
             cfg.customThemes = $state.snapshot(customThemes);
-            await configStorage.setValue(cfg);
+            await saveConfig(cfg);
         }
         onStatus(`✓ ${reader.toUpperCase()} theme override saved`);
     }
@@ -911,9 +929,7 @@
         useStaticInPageLogo = false;
         syncPopupWithReaderTheme = true;
 
-        const cfg = (await configStorage.getValue()) as any;
-        await configStorage.setValue({
-            ...cfg,
+        await saveConfig({
             theme: "dark-amber",
             font: "sans",
             selectedThemeId: undefined,
@@ -1006,9 +1022,7 @@
     }
 
     async function toggleSyncPopupTheme() {
-        const cfg = (await configStorage.getValue()) as any;
-        cfg.syncPopupWithReaderTheme = syncPopupWithReaderTheme;
-        await configStorage.setValue(cfg);
+        await saveConfig({ syncPopupWithReaderTheme });
         onStatus(
             syncPopupWithReaderTheme
                 ? "✓ Popup theme sync with reader enabled"
@@ -1018,9 +1032,7 @@
 
     async function handleToolbarIconPref(val: boolean) {
         useStaticToolbarIcon = val;
-        const cfg = (await configStorage.getValue()) as any;
-        cfg.useStaticToolbarIcon = val;
-        await configStorage.setValue(cfg);
+        await saveConfig({ useStaticToolbarIcon: val });
         onStatus(
             val
                 ? "✓ Classic toolbar icon applied"
@@ -1030,9 +1042,7 @@
 
     async function handleInPageLogoPref(val: boolean) {
         useStaticInPageLogo = val;
-        const cfg = (await configStorage.getValue()) as any;
-        cfg.useStaticInPageLogo = val;
-        await configStorage.setValue(cfg);
+        await saveConfig({ useStaticInPageLogo: val });
 
         const currentColors = getThemeColors(selectedTheme);
         applyThemeToDocument(

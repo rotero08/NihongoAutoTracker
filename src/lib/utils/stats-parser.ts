@@ -33,6 +33,7 @@ export interface ParsedStats {
 }
 
 export interface PopupStatsSummary {
+  todayMins: number;
   todayHoursStr: string;
   weekHoursStr: string;
   monthHoursStr: string;
@@ -89,195 +90,135 @@ export function computeLevelFromXp(totalXp: number): {
   return { level, xpInLevel, xpForNextLevel, xpPercent };
 }
 
-// Persistent module-level cache to eliminate repetitive Date-parsing allocations across renders
-const dateTimestampCache = new Map<string, number>();
-
-function getCachedTimestamp(dateStr: string): number {
-  if (dateTimestampCache.size > 5000) {
-    dateTimestampCache.clear();
-  }
-  let t = dateTimestampCache.get(dateStr);
-  if (t === undefined) {
-    t = new Date(dateStr).getTime();
-    dateTimestampCache.set(dateStr, t);
-  }
-  return t;
-}
+/** The server's reading types; everything else it counts as listening. */
+const READING_TYPES = ['light-novel', 'reading', 'manga', 'vn', 'game', 'book'];
 
 export function isReadingType(type?: string): boolean {
-  if (!type) return false;
-  const t = type.toLowerCase();
-  return t === 'reading' || t === 'manga' || t === 'vn' || t === 'book';
+  return !!type && READING_TYPES.includes(type.toLowerCase());
 }
 
+/* ── Days ─────────────────────────────────────────────────────────────────── */
+
+/** `YYYY-MM-DD` of the local calendar day. */
+export function dayKeyOf(date: Date): string {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+/**
+ * The moment as NihongoTracker dates it: with a day start hour, the time before
+ * it still belongs to the previous day.
+ */
+export function statsNow(stats: any, now = new Date()): Date {
+  return new Date(now.getTime() - (Number(stats?.dayStartHour) || 0) * 3_600_000);
+}
+
+/** Minutes of one per-day entry; anime logged without a time counts 24 per episode, as in the server's totals. */
+function entryMinutes(entry: any, type: string): number {
+  if (entry.time) return entry.time;
+  return type === 'anime' ? (Number(entry.episodes) || 0) * 24 : 0;
+}
+
+/** The day an entry counts for, or nothing when its date is unknown. */
+function entryDayKey(entry: any, stats: any): string | undefined {
+  if (entry.unknownDate) return undefined;
+  if (entry.localDate?.dayKey) return entry.localDate.dayKey;
+  return entry.date ? dayKeyOf(statsNow(stats, new Date(entry.date))) : undefined;
+}
+
+/** The day keys that "today", "this week" (from Monday) and "this month" mean. */
+function currentPeriods(stats: any, now: Date) {
+  const today = statsNow(stats, now);
+  const monday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - ((today.getDay() + 6) % 7));
+  return { todayKey: dayKeyOf(today), mondayKey: dayKeyOf(monday), monthKey: dayKeyOf(today).slice(0, 7) };
+}
+
+function sumPeriods(stats: any, now: Date, visit?: (entry: any, dayKey: string) => void) {
+  const { todayKey, mondayKey, monthKey } = currentPeriods(stats, now);
+  let todayMins = 0;
+  let weekMins = 0;
+  let monthMins = 0;
+
+  for (const typeObj of stats?.statsByType || []) {
+    for (const entry of typeObj.dates || []) {
+      const dayKey = entryDayKey(entry, stats);
+      if (!dayKey) continue;
+      const item = { ...entry, type: typeObj.type, time: entryMinutes(entry, typeObj.type) };
+      if (dayKey === todayKey) todayMins += item.time;
+      if (dayKey >= mondayKey) weekMins += item.time;
+      if (dayKey.startsWith(monthKey)) monthMins += item.time;
+      visit?.(item, dayKey);
+    }
+  }
+  return { todayMins, weekMins, monthMins };
+}
+
+/* Rounded to whole minutes before splitting, so 59.7 minutes reads 1:00, not 0:60. */
 export function formatMinutesToHoursStr(minutes: number): string {
-  const h = Math.floor(minutes / 60);
-  const m = Math.round(minutes % 60);
-  return `${h}:${String(m).padStart(2, '0')}`;
+  const total = Math.round(minutes);
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
 }
 
 export function formatHoursToHMM(totalHours: number): string {
-  const h = Math.floor(totalHours);
-  const m = Math.round((totalHours - h) * 60);
-  return `${h}:${String(m).padStart(2, '0')}`;
+  return formatMinutesToHoursStr(totalHours * 60);
 }
 
 /**
  * Highly optimized, lightweight statistics parser compiled exclusively for popup views.
  * Bypasses intensive historical calendars, bar-chart matrices, and monthly loops.
  */
-export function parsePopupSummary(stats: any): PopupStatsSummary {
-  const defaultRes: PopupStatsSummary = {
-    todayHoursStr: "0:00",
-    weekHoursStr: "0:00",
-    monthHoursStr: "0:00",
-    currentStreak: 0,
-    longestStreak: 0
-  };
-  if (!stats) return defaultRes;
-
-  const statsByType = stats.statsByType || [];
-  const d = new Date();
-  const currentYear = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const r = String(d.getDate()).padStart(2, '0');
-  const todayKey = `${currentYear}-${m}-${r}`;
-  const currentMonthKey = `${currentYear}-${m}`;
-
-  const day = d.getDay();
-  const diff = d.getDate() - day + (day === 0 ? -6 : 1);
-  
-  // Safe calculation to avoid mutating 'd' in place
-  const monday = new Date(d);
-  monday.setDate(diff);
-  monday.setHours(0, 0, 0, 0);
-  const startOfWeekTime = monday.getTime();
-
-  let todayMins = 0;
-  let weekMins = 0;
-  let monthMins = 0;
-
-  for (let i = 0, typeLen = statsByType.length; i < typeLen; i++) {
-    const dates = statsByType[i].dates || [];
-    for (let j = 0, dateLen = dates.length; j < dateLen; j++) {
-      const dObj = dates[j];
-      const key = dObj.localDate?.dayKey;
-      if (key) {
-        if (key === todayKey) todayMins += dObj.time || 0;
-        if (dObj.localDate?.monthKey === currentMonthKey) monthMins += dObj.time || 0;
-      }
-      if (dObj.date) {
-        const t = getCachedTimestamp(dObj.date);
-        if (t >= startOfWeekTime) weekMins += dObj.time || 0;
-      }
-    }
-  }
-
+export function parsePopupSummary(stats: any, now = new Date()): PopupStatsSummary {
+  const { todayMins, weekMins, monthMins } = sumPeriods(stats, now);
   return {
+    todayMins,
     todayHoursStr: formatMinutesToHoursStr(todayMins),
     weekHoursStr: formatMinutesToHoursStr(weekMins),
     monthHoursStr: formatMinutesToHoursStr(monthMins),
-    currentStreak: stats.streaks?.currentStreak ?? 0,
-    longestStreak: stats.streaks?.longestStreak ?? 0
+    currentStreak: stats?.streaks?.currentStreak ?? 0,
+    longestStreak: stats?.streaks?.longestStreak ?? 0
   };
 }
 
 /**
  * Single-Pass core data compiler compiling and structuring raw tracking data.
  */
-export function compileBaseLogs(stats: any, targetOverviewYear: number): CompiledBaseLogs {
+export function compileBaseLogs(stats: any, targetOverviewYear: number, now = new Date()): CompiledBaseLogs {
   const logsByDayKey = new Map<string, any[]>();
   const logsByMonthKey = new Map<number, any[]>();
-  
-  if (!stats) {
-    return {
-      logsByDayKey,
-      logsByMonthKey,
-      todayMins: 0,
-      weekMins: 0,
-      monthMins: 0,
-      totals: {}
-    };
+
+  // Entries are copies: statsData is a Svelte 5 $state proxy, and writing through
+  // it inside a $derived computation breaks the reactive graph.
+  const sums = sumPeriods(stats, now, (item, dayKey) => {
+    let list = logsByDayKey.get(dayKey);
+    if (!list) logsByDayKey.set(dayKey, list = []);
+    list.push(item);
+
+    if (Number(dayKey.slice(0, 4)) !== targetOverviewYear) return;
+    const month = Number(dayKey.slice(5, 7)) - 1;
+    let monthList = logsByMonthKey.get(month);
+    if (!monthList) logsByMonthKey.set(month, monthList = []);
+    monthList.push(item);
+  });
+
+  return { logsByDayKey, logsByMonthKey, ...sums, totals: stats?.totals || {} };
+}
+
+/** Minutes over the last `days` days, today included. */
+export function recentMinutes(logsByDayKey: Map<string, any[]>, days: number, now = new Date()): number {
+  let total = 0;
+  for (let i = 0; i < days; i++) {
+    const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+    for (const entry of logsByDayKey.get(dayKeyOf(day)) ?? []) total += entry.time || 0;
   }
+  return total;
+}
 
-  const statsByType = stats.statsByType || [];
-  const d = new Date();
-  const currentYear = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const r = String(d.getDate()).padStart(2, '0');
-  const todayKey = `${currentYear}-${m}-${r}`;
-  const currentMonthKey = `${currentYear}-${m}`;
-
-  const day = d.getDay();
-  const diff = d.getDate() - day + (day === 0 ? -6 : 1);
-  
-  // Safe calculation avoiding mutation of 'd'
-  const monday = new Date(d);
-  monday.setDate(diff);
-  monday.setHours(0, 0, 0, 0);
-  const startOfWeekTime = monday.getTime();
-
-  let todayMins = 0;
-  let weekMins = 0;
-  let monthMins = 0;
-
-  for (let i = 0, typeLen = statsByType.length; i < typeLen; i++) {
-    const typeObj = statsByType[i];
-    const type = typeObj.type;
-    const dates = typeObj.dates || [];
-    
-    for (let j = 0, dateLen = dates.length; j < dateLen; j++) {
-      const dObj = dates[j];
-      
-      // Create a shallow copy with the type tag attached.
-      // We MUST NOT mutate dObj in place — statsData is a Svelte 5 $state proxy,
-      // and writing through it inside a $derived computation breaks the reactive graph.
-      const item = { ...dObj, type };
-
-      const key = dObj.localDate?.dayKey;
-      if (key) {
-        let list = logsByDayKey.get(key);
-        if (!list) {
-          list = [];
-          logsByDayKey.set(key, list);
-        }
-        list.push(item);
-
-        if (key === todayKey) {
-          todayMins += dObj.time || 0;
-        }
-      }
-
-      if (dObj.date) {
-        const t = getCachedTimestamp(dObj.date);
-        if (t >= startOfWeekTime) {
-          weekMins += dObj.time || 0;
-        }
-      }
-
-      if (dObj.localDate?.monthKey === currentMonthKey) {
-        monthMins += dObj.time || 0;
-      }
-
-      if (dObj.localDate?.year === targetOverviewYear) {
-        const mIdx = (dObj.localDate.month || 1) - 1;
-        let list = logsByMonthKey.get(mIdx);
-        if (!list) {
-          list = [];
-          logsByMonthKey.set(mIdx, list);
-        }
-        list.push(item);
-      }
-    }
-  }
-
+/** Progress towards the daily goal; null when there is none (unset or 0). */
+export function goalProgress(todayMins: number, goalMins: number | undefined) {
+  if (!goalMins || goalMins <= 0) return null;
   return {
-    logsByDayKey,
-    logsByMonthKey,
-    todayMins,
-    weekMins,
-    monthMins,
-    totals: stats.totals || {}
+    goal: goalMins,
+    percent: Math.min(100, Math.floor((todayMins / goalMins) * 100)),
+    done: todayMins >= goalMins,
   };
 }
 
@@ -289,11 +230,14 @@ export function generateHeatmapCells(year: number, logsByDayKey: Map<string, any
   const startDay = jan1.getDay();
   const startDate = new Date(jan1);
   startDate.setDate(jan1.getDate() - startDay);
+  // Whole weeks: 53, or 54 for a leap year that starts on a Saturday.
+  const daysInYear = Math.round((new Date(year + 1, 0, 1).getTime() - jan1.getTime()) / 86_400_000);
+  const cellCount = Math.ceil((startDay + daysInYear) / 7) * 7;
 
   const cells = [];
   const runnerDate = new Date(startDate);
 
-  for (let i = 0; i < 371; i++) {
+  for (let i = 0; i < cellCount; i++) {
     if (i > 0) {
       runnerDate.setDate(runnerDate.getDate() + 1);
     }
@@ -338,51 +282,41 @@ export function generateHeatmapCells(year: number, logsByDayKey: Map<string, any
 }
 
 export function formatMinutesToHuman(minutes: number): string {
-  const h = Math.floor(minutes / 60);
-  const m = Math.round(minutes % 60);
+  const total = Math.round(minutes);
+  const h = Math.floor(total / 60);
+  const m = total % 60;
   if (h > 0) {
     return `${h}h ${m}m`;
   }
   return `${m}m`;
 }
 
-export function computeRecentReadingSpeed(stats: any): number {
-  if (!stats) return 0;
-  const statsByType = stats.statsByType || [];
-  let recentReadingMins = 0;
-  let recentReadingChars = 0;
-  const thirtyDaysAgo = Date.now() - 30 * 24 * 60 * 60 * 1000;
+const SPEED_TYPES = ['light-novel', 'reading', 'book', 'vn'];
+const SPEED_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
-  for (let i = 0, typeLen = statsByType.length; i < typeLen; i++) {
-    const typeObj = statsByType[i];
-    const type = typeObj.type;
-    if (!isReadingType(type)) continue;
-
-    const dates = typeObj.dates || [];
-    for (let j = 0, dateLen = dates.length; j < dateLen; j++) {
-      const dObj = dates[j];
-      if (dObj.date) {
-        const t = getCachedTimestamp(dObj.date);
-        if (t >= thirtyDaysAgo) {
-          recentReadingMins += dObj.time || 0;
-          recentReadingChars += dObj.chars || 0;
-        }
-      }
-    }
+/**
+ * Characters per hour over the last 30 days, 0 with less than 30 minutes of
+ * data. The same rules as `estimateReadingSpeed` (lib/reading/speed.ts).
+ */
+export function computeRecentReadingSpeed(stats: any, now = Date.now()): number {
+  let minutes = 0;
+  let chars = 0;
+  // Per-day entries carry no characters; the server lists the timed reading logs here.
+  for (const entry of stats?.readingSpeedData ?? []) {
+    const age = now - Date.parse(entry.date);
+    if (!SPEED_TYPES.includes(entry.type) || !(age <= SPEED_WINDOW_MS) || !(entry.time > 0) || !(entry.chars > 0)) continue;
+    minutes += entry.time;
+    chars += entry.chars;
   }
-
-  const recentReadingHours = recentReadingMins / 60;
-  return recentReadingHours > 0 ? Math.round(recentReadingChars / recentReadingHours) : 0;
+  return minutes >= 30 ? Math.round((chars / minutes) * 60) : 0;
 }
 
 /**
  * Independent metrics tracking parser compiling the recent 7 days chart values.
  * Aggregates logs into a single structured array of RecentDayData objects and returns a ceiling value in hours.
  */
-export function getRecent7DaysData(logsByDayKey: Map<string, any[]>): { days: RecentDayData[]; ceilingHours: number } {
+export function getRecent7DaysData(logsByDayKey: Map<string, any[]>, now = new Date()): { days: RecentDayData[]; ceilingHours: number } {
   const days: RecentDayData[] = [];
-  const runner = new Date();
-  const nowMs = Date.now();
 
   const listeningMins = Array(7).fill(0);
   const readingMins = Array(7).fill(0);
@@ -390,14 +324,12 @@ export function getRecent7DaysData(logsByDayKey: Map<string, any[]>): { days: Re
   const labels: string[] = [];
 
   for (let i = 6; i >= 0; i--) {
-    runner.setTime(nowMs - i * 24 * 60 * 60 * 1000);
-    const y = runner.getFullYear();
-    const m = String(runner.getMonth() + 1).padStart(2, '0');
-    const r = String(runner.getDate()).padStart(2, '0');
-    const key = `${y}-${m}-${r}`;
+    // Calendar arithmetic: 24-hour steps skip or repeat a day around clock changes.
+    const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+    const key = dayKeyOf(day);
     dayKeys.push(key);
 
-    const label = i === 0 ? "Today" : runner.toLocaleString('en-US', { weekday: 'short' });
+    const label = i === 0 ? "Today" : day.toLocaleString('en-US', { weekday: 'short' });
     labels.push(label);
 
     const dayLogs = logsByDayKey.get(key) || [];
@@ -531,9 +463,9 @@ export function parseStats(stats: any, heatmapYear?: number, overviewYear?: numb
 
   if (!stats) return defaultRes;
 
-  const currentYear = new Date().getFullYear();
-  const targetHeatmapYear = heatmapYear ?? currentYear;
-  const targetOverviewYear = overviewYear ?? currentYear;
+  const now = statsNow(stats);
+  const targetHeatmapYear = heatmapYear ?? now.getFullYear();
+  const targetOverviewYear = overviewYear ?? now.getFullYear();
 
   const base = compileBaseLogs(stats, targetOverviewYear);
   const allTimeHours = base.totals.totalTimeHours || 0;
@@ -589,7 +521,7 @@ export function parseStats(stats: any, heatmapYear?: number, overviewYear?: numb
     totalChars,
     readingSpeed,
     heatmapCells: generateHeatmapCells(targetHeatmapYear, base.logsByDayKey),
-    recent7Days: getRecent7DaysData(base.logsByDayKey).days,
+    recent7Days: getRecent7DaysData(base.logsByDayKey, now).days,
     monthlyOverview: getMonthlyOverviewData(targetOverviewYear, base.logsByMonthKey)
   };
 }

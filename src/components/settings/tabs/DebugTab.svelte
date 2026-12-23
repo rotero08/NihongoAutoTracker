@@ -54,11 +54,12 @@
       browserName = "Apple Safari";
     else if (ua.includes("Edg")) browserName = "Microsoft Edge";
 
-    if (ua.includes("Windows")) osName = "Windows";
+    /* Android and iOS user agents also name Linux and Mac OS. */
+    if (ua.includes("Android")) osName = "Android";
+    else if (ua.includes("iPhone") || ua.includes("iPad")) osName = "iOS";
+    else if (ua.includes("Windows")) osName = "Windows";
     else if (ua.includes("Macintosh")) osName = "macOS";
     else if (ua.includes("Linux")) osName = "Linux";
-    else if (ua.includes("Android")) osName = "Android";
-    else if (ua.includes("iPhone") || ua.includes("iPad")) osName = "iOS";
 
     const extVersion = getExtensionVersion();
 

@@ -1,84 +1,46 @@
 /**
  * ── Reader Overlay Styles & DOM Builder ──────────────────────────────────────
  *
- * Extracted overlay DOM rendering and custom styling rules from text-tracker
- * content script to modularize the codebase and improve readability.
+ * The small timer shown on Japanese pages without a reader integration.
  */
-import { SKIP_HOSTS_DEFAULT, TTU_HOSTS } from '../constants';
-import { addDebugLog } from '../storage/debug';
+import { storage } from 'wxt/utils/storage';
+import { parseDuration } from '@/components/reader/history';
+import type { TrackerConfig } from '../types';
+import { sanitizeColors } from '../utils/color';
 import { fmt } from '../utils/time';
+import type { TimerEngine } from '../utils/timer';
 import { getTheme } from './themes';
 
-let overlayDismissed = false;
-let _overlayTickInterval: any = null;
-let _dragMoveHandler: ((e: MouseEvent) => void) | null = null;
-let _dragUpHandler: (() => void) | null = null;
-
-export function disposeOverlay(): void {
-  if (_overlayTickInterval !== null) { clearInterval(_overlayTickInterval); _overlayTickInterval = null; }
-  if (_dragMoveHandler) { document.removeEventListener('mousemove', _dragMoveHandler); _dragMoveHandler = null; }
-  if (_dragUpHandler) { document.removeEventListener('mouseup', _dragUpHandler); _dragUpHandler = null; }
+/** Where the user dragged the overlay, for the configured corner at the time. */
+export interface OverlayPosition {
+  left: number;
+  top: number;
+  corner: string;
 }
 
-export function getOverlayDismissed(): boolean {
-  return overlayDismissed;
-}
-
-export function setOverlayDismissed(val: boolean) {
-  overlayDismissed = val;
-}
-
-export function isWebsiteOverlaySkipped(cfg: any): boolean {
-  const host = window.location.hostname;
-
-  // High-performance Reader parent page check to avoid layout overlaps (Double Overlay Fix)
-  if (TTU_HOSTS.some((h: string) => host.includes(h))) {
-    return true;
-  }
-
-  const skipSites: string[] = cfg?.skipSites ?? ['youtube.com', 'youtu.be', 'music.youtube.com', 'nihongotracker.app'];
-  if (SKIP_HOSTS_DEFAULT.some(h => host.includes(h))) return true;
-  if (skipSites.some((h: string) => host.includes(h))) return true;
-  return false;
-}
+export const overlayPositionStorage = storage.defineItem<OverlayPosition | null>('local:nat:overlayPos', { fallback: null });
 
 export function injectThemeStyles(themeName: string, fontName: string, customColors?: Record<string, string>) {
   const theme = getTheme(themeName);
-  let style = document.getElementById('nt-theme-styles') as HTMLStyleElement;
-  if (!style) {
-    style = document.createElement('style');
-    style.id = 'nt-theme-styles';
-    document.head.appendChild(style);
-  }
+  // Stored colours end up in a style sheet: only plain colour values get in.
+  const colors: Record<string, string> = { ...theme.colors, ...sanitizeColors(customColors, { ...theme.colors }) };
+  const muted = colors.textMuted || colors.muted;
 
-  const fontValue = fontName === 'sans' ? "system-ui, -apple-system, sans-serif" : (fontName === 'serif' ? "Georgia, serif" : "'Courier New', monospace");
+  const fontValue = fontName === 'sans' ? 'system-ui, -apple-system, sans-serif' : (fontName === 'serif' ? 'Georgia, serif' : "'Courier New', monospace");
 
-  // Resolve colors dynamically from the database config fallback
-  const background = customColors?.background || customColors?.background || theme.colors.background;
-  const surface = customColors?.surface || theme.colors.surface;
-  const surfaceAlt = customColors?.surfaceAlt || theme.colors.surfaceAlt || theme.colors.surfaceAlt;
-  const border = customColors?.border || theme.colors.border;
-  const borderHover = customColors?.borderHover || theme.colors.borderHover;
-  const text = customColors?.text || theme.colors.text;
-  const muted = customColors?.textMuted || customColors?.muted || theme.colors.muted;
-  const accent = customColors?.accent || theme.colors.accent;
-  const accentHover = customColors?.accentHover || theme.colors.accentHover;
-  const success = customColors?.success || theme.colors.success;
-  const error = customColors?.error || theme.colors.error;
-
-  style.textContent = `
-    :root {
-      --nt-background: ${background};
-      --nt-surface: ${surface};
-      --nt-surfaceAlt: ${surfaceAlt};
-      --nt-border: ${border};
-      --nt-borderHover: ${borderHover};
-      --nt-text: ${text};
+  const css = `
+    #nt-overlay, #nt-ttu-chrono-wrapper {
+      --nt-background: ${colors.background};
+      --nt-surface: ${colors.surface};
+      --nt-surfaceAlt: ${colors.surfaceAlt};
+      --nt-border: ${colors.border};
+      --nt-borderHover: ${colors.borderHover};
+      --nt-text: ${colors.text};
       --nt-muted: ${muted};
-      --nt-accent: ${accent};
-      --nt-accentHover: ${accentHover};
-      --nt-success: ${success};
-      --nt-error: ${error};
+      --nt-accent: ${colors.accent};
+      --nt-accentHover: ${colors.accentHover};
+      --nt-success: ${colors.success};
+      --nt-error: ${colors.error};
       --nt-font: ${fontValue};
       --nt-font-mono: ${theme.typography.mono};
       --nt-rounded-box: ${theme.borderRadius}px;
@@ -96,116 +58,30 @@ export function injectThemeStyles(themeName: string, fontName: string, customCol
     #nt-overlay .nt-time { color: var(--nt-accent) !important; font-family: var(--nt-font) !important; }
     #nt-overlay .nt-ctrl {
       color: var(--nt-muted) !important;
-      background: var(--nt-surfaceAlt) !important;
-      border: 1px solid var(--nt-border) !important;
-      border-radius: ${theme.borderRadiusSmall}px !important;
       font-family: var(--nt-font) !important;
     }
-    #nt-overlay .nt-ctrl:hover { color: var(--nt-text) !important; border-color: var(--nt-borderHover) !important; }
+    #nt-overlay .nt-ctrl:hover { color: var(--nt-text) !important; }
     #nt-overlay .nt-close { color: var(--nt-muted) !important; }
     #nt-overlay .nt-close:hover { color: var(--nt-error) !important; }
-    #nt-overlay .nt-edit {
+    #nt-overlay .nt-edit, #nt-overlay .nt-menu {
       background: var(--nt-surfaceAlt) !important;
       color: var(--nt-text) !important;
       border: 1px solid var(--nt-border) !important;
       font-family: var(--nt-font) !important;
     }
+    #nt-overlay .nt-menu button { color: var(--nt-text) !important; font-family: var(--nt-font) !important; }
   `;
-}
 
-export function injectTTUStyles() {
-  if (typeof document === 'undefined' || document.getElementById('nt-ttu-styles')) return;
-  const s = document.createElement('style');
-  s.id = 'nt-ttu-styles';
-  s.textContent = `
-  #nt-ttu-chrono-wrapper,
-  #nt-ttu-chrono-wrapper *,
-  #nt-ttu-dropdown,
-  #nt-ttu-dropdown * {
-    font-family: var(--nt-font, sans-serif) !important;
+  let style = document.getElementById('nt-theme-styles') as HTMLStyleElement | null;
+  if (!style) {
+    style = document.createElement('style');
+    style.id = 'nt-theme-styles';
   }
-  #nt-ttu-chrono-wrapper { position: relative; display: flex; z-index: 40; align-items: center; justify-content: center; flex-shrink: 0; width: 2rem; height: 100%; }
-  #nt-ttu-chrono-btn { background: transparent; border: none; cursor: pointer; display: flex; padding: 0; width: 100%; height: 100%; color: var(--nt-accent); transition: opacity 0.15s ease; align-items: center; justify-content: center; user-select: none; }
-  #nt-ttu-chrono-btn:hover { opacity: 0.7; color: var(--nt-accentHover) !important; }
-  #nt-ttu-chrono-btn:active { transform: scale(0.92); }
-  #nt-ttu-chrono-btn svg { width: 1.7rem; height: 1.7rem; fill: currentColor; }
-  #nt-ttu-dropdown { position: absolute; bottom: 100%; left: 0 !important; right: auto !important; margin-bottom: 8px; background: var(--nt-surface, #252525); border: 1px solid var(--nt-border, #3a3a3a); border-radius: var(--nt-rounded-box, 6px); width: 280px; color: var(--nt-text); box-shadow: 0 8px 24px rgba(0,0,0,0.8); display: none; flex-direction: column; overflow: hidden; writing-mode: horizontal-tb; text-align: left; direction: ltr; transform-origin: bottom left !important; cursor: default; }
-  #nt-ttu-dropdown.open { display: flex; }
-  .nt-ttu-dd-section { padding: 12px; text-align: center; }
-  .nt-ttu-dd-title { font-size: 11px; color: var(--nt-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 12px; }
-  .nt-ttu-stats-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 8px; }
-  .nt-ttu-stat { display: flex; flex-direction: column; align-items: center; gap: 4px; flex: 1; }
-  .nt-ttu-stat-label { font-size: 10px; color: var(--nt-muted); }
-  .nt-ttu-stat-val { font-family: var(--nt-font-mono, monospace); font-size: 14px; color: var(--nt-text); cursor: pointer; padding: 2px 6px; border-radius: 4px; border: 1px solid transparent; transition: background 0.2s; text-align: center; }
-  .nt-ttu-stat-val:hover { background: var(--nt-surfaceAlt, #13131f); border-color: var(--nt-borderHover); }
-  .nt-ttu-stat-val.no-hover { cursor: default; }
-  .nt-ttu-stat-val.no-hover:hover { background: transparent; border-color: transparent; }
-  .nt-ttu-controls { display: flex; gap: 8px; justify-content: center; }
-  .nt-ttu-btn-icon { background: transparent; color: var(--nt-muted); border: none; padding: 8px; cursor: pointer; display: flex; align-items: center; justify-content: center; transition: all 0.2s; border-radius: 50%; }
-  .nt-ttu-btn-icon:hover:not(:disabled) { background: var(--nt-surfaceAlt, #13131f); color: var(--nt-text); }
-  .nt-ttu-btn-icon.primary { color: var(--nt-accent); }
-  .nt-ttu-btn-icon.primary:hover:not(:disabled) { background: rgba(240,180,41,0.15); color: var(--nt-accentHover); }
-  .nt-ttu-btn-icon svg { width: 18px; height: 18px; fill: currentColor; }
-  .nt-ttu-linker { margin-top: 12px; border-top: 1px solid var(--nt-border); padding-top: 12px; }
-  .nt-ttu-link-compact { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--nt-success) !important; padding: 4px 6px; border-radius: 4px; transition: background .15s; background: color-mix(in srgb, var(--nt-success) 5%, transparent) !important; border: 1px solid color-mix(in srgb, var(--nt-success) 20%, transparent) !important; }
-  .nt-ttu-link-compact-inner { display: flex; align-items: center; gap: 6px; cursor: pointer; flex: 1; }
-  .nt-ttu-link-compact-inner:hover { opacity: 0.8; }
-  .nt-ttu-unlink-btn { background: none; border: none; color: var(--nt-error) !important; cursor: pointer; padding: 2px; display: flex; align-items: center; opacity: 0.6; transition: opacity .15s; }
-  .nt-ttu-unlink-btn:hover { opacity: 1; }
-  .nt-ttu-vol-pill { background: transparent; border: none; color: var(--nt-accent); font-family: var(--nt-font-mono, monospace); font-size: 11px; padding: 0 6px; cursor: pointer; opacity: .95; }
-  .nt-ttu-vol-pill:hover { opacity: 1; }
-  .nt-ttu-vol-pill:active { transform: scale(0.92); }
-  .nt-ttu-link-compact-inner svg { width: 12px; height: 12px; stroke: currentColor; stroke-width: 2.5; fill: none; stroke-linecap: round; stroke-linejoin: round; }
-  .nt-ttu-link-edit { display: flex; flex-direction: column; gap: 6px; position: relative; }
-  .nt-ttu-link-edit-row { display: flex; align-items: center; gap: 6px; width: 100%; }
-  .nt-ttu-link-vol-anchor { display: flex; align-items: center; flex: 0 0 auto; }
-  .nt-ttu-link-wrap { display: flex; align-items: center; background: var(--nt-surfaceAlt, #13131f); border: 1px solid var(--nt-border); border-radius: 4px; padding: 0 6px; outline: none !important; flex: 1; min-width: 0; max-width: 100%; box-sizing: border-box; }
-  .nt-ttu-link-wrap:focus-within { border-color: var(--nt-accent); box-shadow: 0 0 0 1px transparent; }
-  .nt-ttu-link-wrap svg { width: 12px; height: 12px; stroke: var(--nt-muted); stroke-width: 2.5; fill: none; stroke-linecap: round; stroke-linejoin: round; }
-  .nt-ttu-link-input { flex: 1; min-width: 0; background: transparent; border: none; color: var(--nt-text); font-family: var(--nt-font-mono, monospace); font-size: 11px; padding: 6px; outline: none !important; }
-  .nt-ttu-link-input:focus { outline: none !important; box-shadow: none !important; }
-  .nt-ttu-vol-input { width: 36px; background: transparent; border: none; border-bottom: 1px solid var(--nt-accent); color: var(--nt-accent); font-family: var(--nt-font-mono, monospace); font-size: 11px; text-align: right; outline: none !important; padding: 0 2px; }
-  .nt-ttu-vol-input:focus { border-bottom-color: var(--nt-accentHover); }
-  .nt-ttu-link-results { display: flex; flex-direction: column; gap: 4px; max-height: 140px; overflow-y: auto; display: none; }
-  .nt-ttu-link-results.open { display: flex; }
-  .nt-ttu-link-item { display: flex; align-items: center; gap: 8px; padding: 6px; cursor: pointer; border-radius: 4px; transition: background .15s; text-align: left; }
-  .nt-ttu-link-item:hover { background: var(--nt-surfaceAlt, #13131f); }
-  .nt-ttu-link-cover { width: 20px; height: 30px; object-fit: cover; border-radius: 2px; }
-  .nt-ttu-link-info { display: flex; flex-direction: column; overflow: hidden; flex: 1; }
-  .nt-ttu-link-t { font-size: 10px; color: var(--nt-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .nt-ttu-history { border-top: 1px solid var(--nt-border); font-size: 12px; }
-  .nt-ttu-history summary { padding: 10px 12px; cursor: pointer; color: var(--nt-muted); outline: none; user-select: none; transition: background 0.2s; }
-  .nt-ttu-history summary:hover { background: var(--nt-surfaceAlt, #13131f); color: var(--nt-text); }
-  .nt-ttu-history-list { max-height: 140px; overflow-y: auto; padding: 0 12px 12px 12px; display: flex; flex-direction: column; gap: 4px; }
-  .nt-ttu-history-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--nt-text); background: var(--nt-surfaceAlt, #13131f); padding: 6px 8px; border-radius: 4px; }
-  .nt-ttu-history-del { background: none; border: none; color: var(--nt-error) !important; cursor: pointer; font-size: 12px; line-height: 1; padding: 0 2px; opacity: .75; }
-  .nt-ttu-history-del:hover { opacity: 1; }
-  `;
-  document.head.appendChild(s);
+  if (style.textContent !== css) style.textContent = css;
+  if (!style.isConnected) (document.head || document.documentElement).appendChild(style);
 }
 
-export function applyOverlayPosition(overlay: HTMLElement, pos: string) {
-  overlay.style.setProperty('top', '', 'important');
-  overlay.style.setProperty('bottom', '', 'important');
-  overlay.style.setProperty('left', '', 'important');
-  overlay.style.setProperty('right', '', 'important');
-
-  if (pos === 'top-left') {
-    overlay.style.setProperty('top', '16px', 'important');
-    overlay.style.setProperty('left', '16px', 'important');
-  } else if (pos === 'top-right') {
-    overlay.style.setProperty('top', '16px', 'important');
-    overlay.style.setProperty('right', '16px', 'important');
-  } else if (pos === 'bottom-left') {
-    overlay.style.setProperty('bottom', '16px', 'important');
-    overlay.style.setProperty('left', '16px', 'important');
-  } else if (pos === 'bottom-right') {
-    overlay.style.setProperty('bottom', '16px', 'important');
-    overlay.style.setProperty('right', '16px', 'important');
-  }
-}
-
-export function injectOverlayCustomOverrides() {
+function injectOverlayOverrides() {
   if (document.getElementById('nt-overlay-custom-overrides')) return;
   const style = document.createElement('style');
   style.id = 'nt-overlay-custom-overrides';
@@ -214,16 +90,13 @@ export function injectOverlayCustomOverrides() {
       opacity: 0.35 !important;
       transition: opacity 0.15s ease-in-out !important;
     }
-    #nt-overlay:hover {
+    #nt-overlay:hover, #nt-overlay:focus-within {
       opacity: 1 !important;
     }
-    #nt-overlay .nt-ctrl,
-    #nt-overlay .nt-close {
+    #nt-overlay > button {
       border: none !important;
       background: transparent !important;
-      background-color: transparent !important;
       box-shadow: none !important;
-      outline: none !important;
       padding: 0 1px !important;
       margin: 0 !important;
       border-radius: 0 !important;
@@ -235,198 +108,220 @@ export function injectOverlayCustomOverrides() {
       line-height: 1 !important;
       vertical-align: middle !important;
     }
-    #nt-overlay button {
-      border: none !important;
-      background: transparent !important;
-      background-color: transparent !important;
-      box-shadow: none !important;
-      outline: none !important;
-    }
   `;
-  document.head.appendChild(style);
+  (document.head || document.documentElement).appendChild(style);
 }
 
-export function updatePauseIconState(pauseBtn: HTMLButtonElement, isPaused: boolean) {
-  pauseBtn.textContent = isPaused ? '▶' : '⏸';
-  if (isPaused) {
-    pauseBtn.style.setProperty('font-size', '10px', 'important');
-    pauseBtn.style.setProperty('transform', 'none', 'important');
-  } else {
-    pauseBtn.style.setProperty('font-size', '13px', 'important');
-    pauseBtn.style.setProperty('transform', 'translateY(-1px)', 'important');
-  }
+/** Take our style sheets off a page that no longer shows the timer or button. */
+export function removeThemeStyles() {
+  document.getElementById('nt-theme-styles')?.remove();
+  document.getElementById('nt-overlay-custom-overrides')?.remove();
 }
 
-export function enforceOverlayLayout(overlay: HTMLElement) {
-  overlay.style.setProperty('display', 'flex', 'important');
-  overlay.style.setProperty('flex-direction', 'row', 'important');
-  overlay.style.setProperty('align-items', 'center', 'important');
-  overlay.style.setProperty('justify-content', 'space-between', 'important');
-  overlay.style.setProperty('gap', '4px', 'important');
-  overlay.style.setProperty('padding', '0 6px', 'important');
-  overlay.style.setProperty('box-sizing', 'border-box', 'important');
-  overlay.style.setProperty('white-space', 'nowrap', 'important');
-  overlay.style.setProperty('height', '22px', 'important');
-  overlay.style.setProperty('width', 'auto', 'important');
-  overlay.style.setProperty('min-width', 'unset', 'important');
-  overlay.style.setProperty('min-height', 'unset', 'important');
-  overlay.style.setProperty('line-height', '1', 'important');
+const LAYOUT: Record<string, string> = {
+  display: 'flex', 'flex-direction': 'row', 'align-items': 'center', 'justify-content': 'space-between', gap: '4px',
+  padding: '0 6px', 'box-sizing': 'border-box', 'white-space': 'nowrap', height: '22px', width: 'auto',
+  'min-width': 'unset', 'min-height': 'unset', 'line-height': '1',
+};
 
-  const handle = overlay.querySelector('.nt-handle') as HTMLElement;
-  if (handle) {
-    handle.style.setProperty('display', 'inline-flex', 'important');
-    handle.style.setProperty('align-items', 'center', 'important');
-    handle.style.setProperty('justify-content', 'center', 'important');
-    handle.style.setProperty('cursor', 'grab', 'important');
-    handle.style.setProperty('user-select', 'none', 'important');
-    handle.style.setProperty('margin-right', '1px', 'important');
-    handle.style.setProperty('font-size', '10px', 'important');
-    handle.style.setProperty('height', '100%', 'important');
-    handle.style.setProperty('line-height', '1', 'important');
-  }
-
-  const timeEl = overlay.querySelector('.nt-time') as HTMLElement;
-  if (timeEl) {
-    timeEl.style.setProperty('display', 'inline-flex', 'important');
-    timeEl.style.setProperty('align-items', 'center', 'important');
-    timeEl.style.setProperty('justify-content', 'center', 'important');
-    timeEl.style.setProperty('font-variant-numeric', 'tabular-nums', 'important');
-    timeEl.style.setProperty('margin-right', '2px', 'important');
-    timeEl.style.setProperty('font-size', '12px', 'important');
-    timeEl.style.setProperty('height', '100%', 'important');
-    timeEl.style.setProperty('line-height', '1', 'important');
-  }
-
-  const buttons = overlay.querySelectorAll('button');
-  buttons.forEach(btn => {
-    btn.style.setProperty('display', 'inline-flex', 'important');
-    btn.style.setProperty('align-items', 'center', 'important');
-    btn.style.setProperty('justify-content', 'center', 'important');
-    btn.style.setProperty('height', '100%', 'important');
-    btn.style.setProperty('line-height', '1', 'important');
-    btn.style.setProperty('vertical-align', 'middle', 'important');
-  });
+function style(el: HTMLElement, styles: Record<string, string>) {
+  for (const [name, value] of Object.entries(styles)) el.style.setProperty(name, value, 'important');
 }
 
-export function runOverlaySetup(cfg: any) {
-  addDebugLog('INFO', 'TextTracker', `Building Overlay`, {
-    url: window.location.href,
-    pos: cfg.overlayPosition
-  });
+const CORNERS: Record<string, Record<string, string>> = {
+  'top-left': { top: '16px', left: '16px' },
+  'top-right': { top: '16px', right: '16px' },
+  'bottom-left': { bottom: '16px', left: '16px' },
+  'bottom-right': { bottom: '16px', right: '16px' },
+};
 
-  if (overlayDismissed) {
-    const existing = document.getElementById('nt-overlay');
-    if (existing) existing.style.display = 'none';
-    return;
-  }
+export interface ReadingOverlay {
+  element: HTMLElement;
+  /** Apply the configured corner and show or hide it. */
+  update(cfg: TrackerConfig): void;
+  dispose(): void;
+}
 
-  let overlay = document.getElementById('nt-overlay');
-  if (!overlay) {
-    overlay = document.createElement('div');
-    overlay.id = 'nt-overlay';
-    const handle = document.createElement('div');
-    handle.className = 'nt-handle'; handle.title = 'Drag to move'; handle.textContent = '⠿';
-    const timeEl = document.createElement('span');
-    timeEl.className = 'nt-time'; timeEl.textContent = '0:00'; timeEl.title = 'Click to edit';
-    const pauseBtn = document.createElement('button');
-    pauseBtn.className = 'nt-ctrl'; pauseBtn.title = 'Pause / Resume';
-    const resetBtn = document.createElement('button');
-    resetBtn.className = 'nt-ctrl'; resetBtn.textContent = '↺'; resetBtn.title = 'Reset timer';
-    const closeBtn = document.createElement('button');
-    closeBtn.className = 'nt-close'; closeBtn.textContent = '×'; closeBtn.title = 'Hide overlay (until reload)';
-    closeBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      overlayDismissed = true;
-      overlay!.style.display = 'none';
+export function createReadingOverlay(options: {
+  timer: TimerEngine;
+  cfg: TrackerConfig;
+  /** "Hide until reload". */
+  onHide: () => void;
+  /** "Never on this site". */
+  onNever: () => void;
+}): ReadingOverlay {
+  const { timer } = options;
+  document.getElementById('nt-overlay')?.remove();
+
+  const make = <K extends keyof HTMLElementTagNameMap>(tag: K, className: string, title = '', text = '') => {
+    const el = document.createElement(tag);
+    el.className = className;
+    if (title) el.title = title;
+    if (text) el.textContent = text;
+    return el;
+  };
+  /** Page scripts can click elements in their own DOM: only the user's input acts. */
+  const on = <K extends keyof HTMLElementEventMap>(el: HTMLElement, type: K, fn: (e: HTMLElementEventMap[K]) => void) =>
+    el.addEventListener(type, (e) => {
+      if (e.isTrusted) fn(e as HTMLElementEventMap[K]);
     });
 
-    updatePauseIconState(pauseBtn, false);
-    resetBtn.style.setProperty('font-size', '11px', 'important');
-    closeBtn.style.setProperty('font-size', '12px', 'important');
+  const overlay = make('div', '');
+  overlay.id = 'nt-overlay';
+  const handle = make('div', 'nt-handle', 'Drag to move', '⠿');
+  const timeEl = make('span', 'nt-time', 'Click to edit', '0:00');
+  const pauseBtn = make('button', 'nt-ctrl', 'Pause / Resume');
+  const resetBtn = make('button', 'nt-ctrl', 'Reset timer', '↺');
+  const closeBtn = make('button', 'nt-close', 'Hide', '×');
+  const menu = make('div', 'nt-menu');
+  const hide = make('button', '', '', 'Hide until reload');
+  const never = make('button', '', '', 'Never on this site');
+  menu.append(hide, never);
+  menu.hidden = true;
+  overlay.append(handle, timeEl, pauseBtn, resetBtn, closeBtn, menu);
 
-    overlay.append(handle, timeEl, pauseBtn, resetBtn, closeBtn);
-    document.body.appendChild(overlay);
+  style(overlay, LAYOUT);
+  style(handle, { 'touch-action': 'none', 'font-size': '10px', height: '100%', display: 'inline-flex', 'align-items': 'center' });
+  style(timeEl, { display: 'inline-flex', 'align-items': 'center', 'font-variant-numeric': 'tabular-nums', 'font-size': '12px', height: '100%', margin: '0 2px 0 0' });
+  style(resetBtn, { 'font-size': '11px' });
+  style(closeBtn, { 'font-size': '12px' });
 
-    let dragging = false, ox = 0, oy = 0;
-    handle.addEventListener('mousedown', e => {
-      dragging = true;
-      const r = overlay!.getBoundingClientRect();
-      ox = e.clientX - r.left; oy = e.clientY - r.top;
-      overlay!.style.setProperty('right', '', 'important');
-      overlay!.style.setProperty('bottom', '', 'important');
-      overlay!.style.setProperty('left', r.left + 'px', 'important');
-      overlay!.style.setProperty('top', r.top + 'px', 'important');
-      handle.style.cursor = 'grabbing'; e.preventDefault();
-    });
-    _dragMoveHandler = (e: MouseEvent) => { if (dragging) { overlay!.style.setProperty('left', (e.clientX - ox) + 'px', 'important'); overlay!.style.setProperty('top', (e.clientY - oy) + 'px', 'important'); } };
-    _dragUpHandler = () => { if (dragging) { dragging = false; handle.style.cursor = 'grab'; } };
-    document.addEventListener('mousemove', _dragMoveHandler);
-    document.addEventListener('mouseup', _dragUpHandler);
+  const refresh = () => {
+    // Pages that replace their body would take the overlay with them.
+    if (!overlay.isConnected) document.body?.appendChild(overlay);
+    injectOverlayOverrides();
+    if (timeEl.isConnected) timeEl.textContent = fmt(timer.getTotal());
+    const paused = timer.getIsPaused();
+    const icon = paused ? '▶' : '⏸';
+    if (pauseBtn.textContent === icon) return;
+    pauseBtn.textContent = icon;
+    pauseBtn.classList.toggle('active', paused);
+    style(pauseBtn, paused ? { 'font-size': '10px', transform: 'none' } : { 'font-size': '13px', transform: 'translateY(-1px)' });
+  };
 
-    // Centralized helper to immediately sync state modifications to the layout DOM elements
-    const updateOverlayUI = () => {
-      const nt = (window as any).__nt_tracker_session_active_ms__;
-      if (nt) {
-        timeEl.textContent = fmt(nt.getTotal());
-        const isPaused = nt.isPaused();
-        const curD = pauseBtn.textContent;
-        if (isPaused && curD !== '▶') {
-          updatePauseIconState(pauseBtn, true);
-          pauseBtn.classList.add('active');
-        } else if (!isPaused && curD !== '⏸') {
-          updatePauseIconState(pauseBtn, false);
-          pauseBtn.classList.remove('active');
-        }
-      }
+  on(pauseBtn, 'click', () => {
+    timer.pause(!timer.getIsPaused());
+    refresh();
+  });
+  on(resetBtn, 'click', () => {
+    timer.setMs(0);
+    refresh();
+  });
+  on(timeEl, 'click', () => {
+    const input = make('input', 'nt-edit');
+    input.type = 'text';
+    input.placeholder = 'M:SS';
+    const initial = fmt(timer.getTotal());
+    input.value = initial;
+    let done = false;
+    const finish = (commit: boolean) => {
+      if (done) return;
+      done = true;
+      // An empty or unchanged field keeps the value.
+      const ms = commit && input.value !== initial ? parseDuration(input.value) : null;
+      if (ms !== null) timer.setMs(ms);
+      input.replaceWith(timeEl);
+      refresh();
     };
-
-    pauseBtn.addEventListener('click', () => {
-      const nt = (window as any).__nt_tracker_session_active_ms__;
-      if (nt) {
-        const nowPaused = !nt.isPaused();
-        nt.pause(nowPaused);
-        updateOverlayUI();
-      }
+    on(input, 'blur', () => finish(true));
+    on(input, 'keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') finish(true);
+      else if (e.key === 'Escape') finish(false);
     });
-    resetBtn.addEventListener('click', () => {
-      const nt = (window as any).__nt_tracker_session_active_ms__;
-      if (nt) {
-        nt.setMs(0);
-        updateOverlayUI();
-      }
-    });
-    timeEl.addEventListener('click', () => {
-      const nt = (window as any).__nt_tracker_session_active_ms__;
-      if (!nt) return;
-      const input = document.createElement('input');
-      input.type = 'text'; input.className = 'nt-edit';
-      input.value = fmt(nt.getTotal()); input.placeholder = 'M:SS';
-      const commit = () => {
-        const parts = input.value.split(':').map(Number);
-        let ms = -1;
-        if (!parts.some(isNaN)) {
-          if (parts.length === 1) ms = parts[0] * 60 * 1000;
-          else if (parts.length === 2) ms = (parts[0] * 60 + parts[1]) * 1000;
-          else if (parts.length === 3) ms = (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000;
-        }
-        if (ms >= 0) nt.setMs(ms);
-        input.replaceWith(timeEl);
-        updateOverlayUI();
-      };
-      input.addEventListener('blur', commit);
-      input.addEventListener('keydown', e => { if (e.key === 'Enter') input.blur(); });
-      timeEl.replaceWith(input); input.focus(); input.select();
-    });
+    timeEl.replaceWith(input);
+    input.focus();
+    input.select();
+  });
 
-    // Run interval tick updates at 200ms to keep timer transitions smooth
-    _overlayTickInterval = setInterval(updateOverlayUI, 200);
-  }
+  on(closeBtn, 'click', (e) => {
+    e.stopPropagation();
+    const rect = overlay.getBoundingClientRect();
+    menu.classList.toggle('up', rect.top > window.innerHeight / 2);
+    menu.classList.toggle('left', rect.left < window.innerWidth / 2);
+    menu.hidden = !menu.hidden;
+  });
+  on(hide, 'click', () => {
+    menu.hidden = true;
+    options.onHide();
+  });
+  on(never, 'click', () => {
+    menu.hidden = true;
+    options.onNever();
+  });
+  const outside = (e: Event) => {
+    if (!menu.hidden && !e.composedPath().includes(overlay)) menu.hidden = true;
+  };
+  document.addEventListener('click', outside, true);
+  // A click on a button leaves the focus on the page: space and page keys keep scrolling it.
+  on(overlay, 'mousedown', (e) => {
+    if ((e.target as Element).closest('button') && !overlay.querySelector('input:focus')) e.preventDefault();
+  });
 
-  const pos = cfg.overlayPosition ?? 'top-right';
-  applyOverlayPosition(overlay, pos);
-  injectOverlayCustomOverrides();
-  enforceOverlayLayout(overlay);
+  // Dragging, kept inside the window.
+  let corner = options.cfg.overlayPosition ?? 'top-right';
+  let saved: OverlayPosition | null = null;
+  let grab: { x: number; y: number } | null = null;
 
-  if (cfg.overlayPosition === 'hidden') overlay.style.setProperty('display', 'none', 'important');
-  else overlay.style.setProperty('display', 'flex', 'important');
+  const moveTo = (left: number, top: number) => {
+    const clamp = (value: number, max: number) => Math.max(0, Math.min(value, Math.max(0, max)));
+    const x = clamp(left, window.innerWidth - overlay.offsetWidth);
+    const y = clamp(top, window.innerHeight - overlay.offsetHeight);
+    style(overlay, { left: `${x}px`, top: `${y}px`, right: 'auto', bottom: 'auto' });
+    return { left: x, top: y };
+  };
+
+  const place = () => {
+    if (saved && saved.corner === corner) {
+      moveTo(saved.left, saved.top);
+      return;
+    }
+    for (const side of ['top', 'right', 'bottom', 'left']) overlay.style.removeProperty(side);
+    style(overlay, CORNERS[corner] ?? CORNERS['top-right']);
+  };
+
+  on(handle, 'pointerdown', (e) => {
+    if (e.button !== 0) return;
+    const rect = overlay.getBoundingClientRect();
+    grab = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    handle.setPointerCapture?.(e.pointerId);
+    e.preventDefault();
+  });
+  on(handle, 'pointermove', (e) => {
+    if (grab) saved = { ...moveTo(e.clientX - grab.x, e.clientY - grab.y), corner };
+  });
+  const drop = () => {
+    if (!grab) return;
+    grab = null;
+    if (saved) void overlayPositionStorage.setValue(saved);
+  };
+  on(handle, 'pointerup', drop);
+  on(handle, 'pointercancel', drop);
+  const onResize = () => place();
+  window.addEventListener('resize', onResize, { passive: true });
+
+  const interval = setInterval(refresh, 200);
+  refresh();
+  void overlayPositionStorage.getValue().then((value) => {
+    saved = value;
+    place();
+  });
+
+  const update = (cfg: TrackerConfig) => {
+    corner = cfg.overlayPosition ?? 'top-right';
+    style(overlay, { display: corner === 'hidden' ? 'none' : 'flex' });
+    if (corner !== 'hidden') place();
+  };
+  update(options.cfg);
+
+  return {
+    element: overlay,
+    update,
+    dispose() {
+      clearInterval(interval);
+      document.removeEventListener('click', outside, true);
+      window.removeEventListener('resize', onResize);
+      overlay.remove();
+    },
+  };
 }

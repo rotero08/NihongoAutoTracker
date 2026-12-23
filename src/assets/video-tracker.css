@@ -1,9 +1,3 @@
-.ytp-time-display {
-  display: flex !important;
-  align-items: center !important;
-  overflow: visible !important;
-}
-
 #nt-status-badge {
 margin-left: 8px;
 display: inline-flex !important;
@@ -57,12 +51,32 @@ background-color: rgba(195, 195, 195, 0.2) !important;
   filter: drop-shadow(0 1px 2px rgba(0,0,0,0.8));
 }
 
-.nt-brand-label { display: none; }
-
 .nt-time-label {
   color: #ffffff;
   font-size: 14px;
   font-weight: 500;
   font-family: "Roboto", "Arial", sans-serif !important;
   line-height: 1 !important;
+}
+
+/* Not queued or sent: the tooltip says why. */
+#nt-status-badge.nt-not-tracked .nt-badge-logo,
+#nt-status-badge.nt-not-tracked .nt-time-label {
+  opacity: 0.5;
+}
+
+#nt-status-badge.nt-not-tracked .nt-badge-logo {
+  filter: grayscale(1);
+}
+
+/* Queued in direct mode: sent when the video ends. */
+#nt-status-badge.nt-auto-send .nt-pill-visual-wrapper::after {
+  content: "";
+  position: absolute;
+  top: 9px;
+  left: 27px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--color-success, #3ddc84);
 }

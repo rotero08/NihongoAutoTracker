@@ -3,6 +3,27 @@
  * Single source of truth for configurations, data structures, and adapter interfaces.
  */
 
+import type { ReaderId } from './reading/types';
+
+/** Reading log types NihongoTracker accepts; `reading` is free-form text with no catalogue media. */
+export type ReadingMediaType = 'light-novel' | 'manga' | 'vn' | 'reading';
+
+/** The three pending queues in local storage. */
+export type QueueName = 'video' | 'reading' | 'stremio';
+
+/** A host the user marked as running a reader (self-hosted ttsu, mokuro, YomiYasu...). */
+export interface ReaderSiteRule {
+  /** `location.host`: hostname plus a non-default port. */
+  host: string;
+  readerId: ReaderId;
+}
+
+/** Per-channel override of the video filters. */
+export interface ChannelRule {
+  rule: 'always' | 'never';
+  name?: string;
+}
+
 /* ── Base Configuration ── */
 export interface TrackerConfig {
   apiKey?: string;
@@ -31,18 +52,35 @@ export interface TrackerConfig {
   trackTime?: boolean;
   overlayPosition?: string;
   allowListOnly?: boolean;
+  /* Site lists. With `siteListsVersion: 2` they hold only the user's own changes
+     on top of the built-in lists (lib/sites); older configs hold full lists. */
+  siteListsVersion?: number;
   allowSites?: string[];
   skipSites?: string[];
+  /** Sites set back to automatic detection although a built-in list names them. */
+  autoSites?: string[];
+  /** Built-in list entries the user switched off. */
+  disabledDefaultSites?: string[];
 
   /* ── Reader Toggles ── */
   readerAutoSave?: boolean;
   readerDirectSend?: boolean;
+  /** Hide reader dashboard controls that cannot be used right now instead of greying them out. */
+  hideUnavailableActions?: boolean;
   ttuAutoSave?: boolean;
   ttuDirectSend?: boolean;
   ttuEnabled?: boolean;
   yatsuEnabled?: boolean;
   yomiyasuEnabled?: boolean;
   titleRegexes?: Array<{ desc: string; re: string }>;
+  /** Extra hosts running a supported reader. */
+  readerSites?: ReaderSiteRule[];
+  /** Per-reader switches, on by default (ttsu, Yatsu and YomiYasu keep their old keys). */
+  readersEnabled?: Partial<Record<ReaderId, boolean>>;
+  /** Pause a reading timer after this long without input; 0 turns it off. Default 5. */
+  readingIdlePauseMinutes?: number;
+  /** Characters per hour for time estimates; 0 takes it from the stats, else 10000. */
+  readingSpeedCharsPerHour?: number;
 
   /* ── Auto-Send Queue Settings ── */
   autoSendEndOfDay?: boolean;
@@ -70,6 +108,13 @@ export interface TrackerConfig {
   logMusicVideos?: boolean;
   /** Also log Japanese videos that are subtitled in another language. Off by default. */
   logSubtitledVideos?: boolean;
+  /** Keyed by channel id, or `name:<channel>` when the id is unknown. */
+  channelRules?: Record<string, ChannelRule>;
+  /** Count video time (default) or the real time spent watching. */
+  videoTimeMode?: 'video' | 'real';
+  dailyGoalMinutes?: number;
+  /** Queue size on the toolbar icon; seeded from `showTotalInBadge`, which now only means the player badge. */
+  showQueueCountOnIcon?: boolean;
 
   /* ── Optional Stremio via Trakt integration ── */
   stremioEnabled?: boolean;
@@ -87,6 +132,14 @@ export interface TrackerConfig {
   stremioActivatedAt?: string;
 }
 
+/** Reader "Direct Send" button, including the pre-4.0 ttsu key. */
+export const directSendEnabled = (cfg: TrackerConfig): boolean =>
+  cfg.readerDirectSend ?? cfg.ttuDirectSend ?? false;
+
+/** Reader auto-sync to the queue, including the pre-4.0 ttsu key. */
+export const autoSaveEnabled = (cfg: TrackerConfig): boolean =>
+  cfg.readerAutoSave ?? cfg.ttuAutoSave ?? true;
+
 /* ── Custom Theme Schemas ── */
 export interface CustomTheme {
   id: string;
@@ -100,10 +153,56 @@ export interface QueueSession {
   secs: number;
   date: string;
   chars?: number;
+  pages?: number;
   season?: number;
   episode?: number;
   traktHistoryId?: string;
   episodeTitle?: string;
+  /** Present once the tracker no longer owns the session. Holds what the tracker had then. */
+  sealed?: { secs: number; chars: number; pages: number };
+  /** Video direct mode: send this session when it ends. */
+  autoSend?: boolean;
+  /** Minutes this session was posted as, so a retry posts the same log. */
+  postedMinutes?: number;
+}
+
+/** Hand edits of an item's totals: total = sum of its sessions + adjust. */
+export interface QueueAdjust {
+  secs?: number;
+  chars?: number;
+  pages?: number;
+  episodes?: number;
+}
+
+/** Progress of a send; absent while an item just waits in the queue. */
+export interface SendState {
+  state: 'pending' | 'sending' | 'failed';
+  attempts: number;
+  lastAttemptAt?: number;
+  error?: string;
+  status?: number;
+  /** Sent without the user asking (end of day, direct mode), so it may be retried. */
+  auto?: boolean;
+  nextRetryAt?: number;
+  /** Set when only some sessions of the item were asked for. */
+  only?: string[];
+  /** Combined log: the sessions and key of that log, so a retry repeats it. */
+  group?: { sessionIds: string[]; key: string };
+}
+
+/** Fields the user changed by hand, which trackers must not overwrite. */
+export interface EditedFields {
+  title?: boolean;
+  description?: boolean;
+  date?: boolean;
+  volume?: boolean;
+}
+
+/** Fields every queue item shares. */
+export interface QueueItemState {
+  adjust?: QueueAdjust;
+  send?: SendState;
+  edited?: EditedFields;
 }
 
 export interface TTUHistorySession {
@@ -111,6 +210,8 @@ export interface TTUHistorySession {
   date: string;
   timeMs: number;
   chars: number;
+  /** The volume read, for manga: one book key spans a whole series there. */
+  volume?: number;
 }
 
 export interface TTULinkedBook {
@@ -119,7 +220,7 @@ export interface TTULinkedBook {
   mediaData: ReadingMediaData;
 }
 
-export interface QueuedVideoLog {
+export interface QueuedVideoLog extends QueueItemState {
   id: string;
   contentTitleNative: string;
   contentTitleEnglish: string;
@@ -133,11 +234,15 @@ export interface QueuedVideoLog {
   channelTitle?: string;
   mediaId?: string;
   mediaData?: VideoMediaData;
+  playlistBatch?: { id: string; title: string };
 }
 
-export interface QueuedReadingLog {
+export interface QueuedReadingLog extends QueueItemState {
   id: string;
+  /** Names the queue, not the log type: that comes from `mediaType`. */
   type: 'reading';
+  mediaType?: ReadingMediaType;
+  pages?: number;
   contentTitleNative: string;
   contentTitleEnglish?: string;
   description?: string;
@@ -157,8 +262,9 @@ export interface QueuedReadingLog {
 /** Log types NihongoTracker files watched (non-YouTube) media under. */
 export type WatchLogType = 'anime' | 'movie' | 'tv show';
 
-export interface QueuedStremioLog {
+export interface QueuedStremioLog extends QueueItemState {
   id: string;
+  traktShowId?: string;
   type: 'stremio';
   logType: WatchLogType;
   contentTitleNative: string;
@@ -197,6 +303,7 @@ export interface ReadingMediaData {
   coverImage?: string;
   chapters?: number;
   volumes?: number;
+  type?: ReadingMediaType;
 }
 
 export interface AnimeMediaData {
@@ -215,20 +322,25 @@ export interface AnimeMediaData {
 }
 
 /* ── Log Submissions ── */
-export interface LogPayload {
-  type: 'video' | 'reading' | 'anime' | 'movie' | 'tv show';
-  mediaId: string | number;
+/** Body of `POST /logs`. Built by lib/queue/payload. */
+export interface NtLogPayload {
+  type: 'video' | 'light-novel' | 'manga' | 'vn' | 'reading' | 'anime' | 'movie' | 'tv show';
   description: string;
-  mediaData?: VideoMediaData | ReadingMediaData | AnimeMediaData;
+  /** Minutes. */
   time: number;
   date: string;
-  private: boolean;
-  episodes: number;
+  chars: number;
   pages: number;
-  unknownDate: boolean;
-  chars?: number;
+  episodes: number;
   volume?: number;
+  private: boolean;
+  unknownDate: false;
+  mediaId?: string;
+  mediaData?: Record<string, unknown>;
+  playlistBatchId?: string;
+  playlistBatchTitle?: string;
 }
+
 
 /* ── System Debug Logs ── */
 export interface DebugLogEntry {

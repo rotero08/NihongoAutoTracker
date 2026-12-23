@@ -10,6 +10,8 @@
  * MAIN world is asked to republish whenever the two disagree.
  */
 
+import { hostMatches } from './hosts';
+
 export const PLAYER_SNAPSHOT_ATTR = 'data-nat-player-snapshot';
 export const PLAYER_SNAPSHOT_REQUEST_EVENT = 'nat-request-player-snapshot';
 
@@ -59,7 +61,7 @@ export interface YouTubePlayerSnapshot {
 export function getYouTubeVideoId(url: string = window.location.href): string | null {
   try {
     const parsed = new URL(url);
-    if (parsed.hostname.includes('youtu.be')) {
+    if (hostMatches(parsed.hostname, 'youtu.be')) {
       return parsed.pathname.split('/').filter(Boolean)[0] || null;
     }
     const fromQuery = parsed.searchParams.get('v');

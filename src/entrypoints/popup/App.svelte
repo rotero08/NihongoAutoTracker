@@ -10,17 +10,19 @@
     videoQueueStorage,
     readingQueueStorage,
     stremioQueueStorage,
-    updateVideoQueueAtomic,
-    updateReadingQueueAtomic,
-    updateStremioQueueAtomic,
   } from "@/lib/storage/queues";
   import { configStorage } from "@/lib/storage/config";
   import QueueList from "@/components/popup/QueueList.svelte";
   import PopupStats from "@/components/popup/PopupStats.svelte";
+  import SiteControl from "@/components/popup/SiteControl.svelte";
   import ConfirmModal from "@/components/common/ConfirmModal.svelte";
   import CustomSelect from "@/components/common/CustomSelect.svelte";
+  import UndoBar from "@/components/common/UndoBar.svelte";
+  import { patchConfig } from "@/lib/api/nihongotracker";
+  import { findReaderByUrl } from "@/lib/reading/readers";
+  import { addTotals, formatTotals, pendingTotals } from "@/lib/ui/queue-view";
   import { notify } from "@/lib/utils/toast";
-  import { sendAllQueued } from "@/lib/utils/queue-actions";
+  import { clearQueues, sendAllQueued, type QueueType } from "@/lib/utils/queue-actions";
   import {
     applyThemeToDocument,
     applyCustomThemeToDoc,
@@ -30,6 +32,9 @@
     FONT_OPTIONS,
     DYNAMIC_LOGO_SVG,
     READER_MATCH_COLORS,
+    themeKeyForReader,
+    withoutCustomTheme,
+    type ThemeConfig,
   } from "@/lib/ui/themes";
   import {
     THEME_CACHE_KEY,
@@ -57,6 +62,7 @@
   let currentFilter = $state<QueueFilter>("all");
   let isSendingAll = $state(false);
   let confirmModal = $state<any>(null);
+  let undoBar = $state<UndoBar | undefined>(undefined);
 
   /* Appearance states */
   let selectedTheme = $state("dark-amber");
@@ -65,21 +71,30 @@
   let customThemes = $state<any[]>([]);
   let syncPopupWithReaderTheme = $state(true);
   let activeUrl = $state("");
+  let activeTitle = $state("");
+  let config = $state.raw<ThemeConfig>({});
+  /** Colours the reader of the active tab reported, for "Match Reader Theme". */
+  let detectedColors: any = null;
 
-  const isReaderTab = $derived(
-    activeUrl.includes("reader.ttsu.app") ||
-      activeUrl.includes("app.yatsu.moe") ||
-      activeUrl.includes("manga.manabe.es"),
-  );
+  const readerThemeKey = (url: string, cfg: ThemeConfig) => themeKeyForReader(findReaderByUrl(url, cfg)?.id);
+  const isReaderTab = $derived(!!readerThemeKey(activeUrl, config));
 
   async function disableSyncDirectly(e: MouseEvent) {
     e.stopPropagation();
-    syncPopupWithReaderTheme = false;
-    const cfg = (await configStorage.getValue()) as any;
-    cfg.syncPopupWithReaderTheme = false;
-    await configStorage.setValue(cfg);
+    await updateSettings({ syncPopupWithReaderTheme: false });
     showStatus("✓ Popup theme unlocked");
-    applyInitialTheme(cfg, activeUrl, null);
+  }
+
+  /** Save settings and apply them here at once (`null` removes a key). */
+  async function updateSettings(patch: Record<string, unknown>) {
+    try {
+      await patchConfig(patch);
+      const next: Record<string, unknown> = { ...config, ...patch };
+      for (const [key, value] of Object.entries(patch)) if (value === null) delete next[key];
+      applyConfig(next as ThemeConfig);
+    } catch (err) {
+      showStatus(`⚠ ${err instanceof Error ? err.message : err}`, true);
+    }
   }
 
   const total = $derived(videoQueue.length + readingQueue.length + stremioQueue.length);
@@ -107,6 +122,16 @@
   });
 
   const filterLabel = $derived(tabs.find((tab) => tab.id === currentFilter)?.label.toLowerCase() ?? "all");
+  const pending = $derived.by(() => {
+    const queues = queuesInScope();
+    return formatTotals(
+      addTotals(
+        pendingTotals(queues.reading, "reading"),
+        pendingTotals(queues.video, "video"),
+        pendingTotals(queues.stremio, "stremio"),
+      ),
+    );
+  });
 
   function isCustomThemeId(id: string): boolean {
     return id === "custom" || id.startsWith("custom_");
@@ -162,34 +187,14 @@
     const useStaticInPageLogo = cfg?.useStaticInPageLogo === true;
     let matchedColors: any = null;
 
-    if (cfg?.syncPopupWithReaderTheme !== false && activeUrl) {
-      let activeReaderTheme = "global";
-      let readerKey = "";
-
-      if (activeUrl.includes("reader.ttsu.app")) {
-        activeReaderTheme = cfg?.ttuThemeOverride ?? "global";
-        readerKey = "ttu";
-      } else if (activeUrl.includes("app.yatsu.moe")) {
-        activeReaderTheme = cfg?.yatsuThemeOverride ?? "global";
-        readerKey = "yatsu";
-      } else if (activeUrl.includes("manga.manabe.es")) {
-        activeReaderTheme = cfg?.yomiyasuThemeOverride ?? "global";
-        readerKey = "yomiyasu";
-      }
-
-      if (activeReaderTheme !== "global") {
-        if (activeReaderTheme === "match-reader") {
-          themeVal = `match-reader-${readerKey}`;
-          if (detectedColors) {
-            matchedColors = detectedColors;
-          } else {
-            if (READER_MATCH_COLORS[readerKey]) {
-              matchedColors = READER_MATCH_COLORS[readerKey];
-            }
-          }
-        } else {
-          themeVal = activeReaderTheme;
-        }
+    const readerKey = cfg?.syncPopupWithReaderTheme !== false && activeUrl ? readerThemeKey(activeUrl, cfg) : undefined;
+    if (readerKey) {
+      const activeReaderTheme = cfg?.[`${readerKey}ThemeOverride`] ?? "global";
+      if (activeReaderTheme === "match-reader") {
+        themeVal = `match-reader-${readerKey}`;
+        matchedColors = detectedColors ?? READER_MATCH_COLORS[readerKey];
+      } else if (activeReaderTheme !== "global") {
+        themeVal = activeReaderTheme;
       }
     }
 
@@ -249,6 +254,7 @@
     ]);
 
     activeUrl = activeTabs[0]?.url || "";
+    activeTitle = activeTabs[0]?.title || "";
     let host = "";
     try {
       if (activeUrl) host = new URL(activeUrl).hostname;
@@ -256,7 +262,6 @@
       /* Not a parseable URL (internal page): no host, so no reader theme to match. */
     }
 
-    let detectedColors = null;
     if (host) {
       try {
         detectedColors = await storage.getItem(`local:readerColors:${host}`);
@@ -277,32 +282,24 @@
     videoQueue = vQueue;
     readingQueue = rQueue;
     stremioQueue = sQueue;
-    hasApiKey = !!cfg?.apiKey;
-    username = cfg?.username ?? "";
-    customThemes = cfg?.customThemes ?? [];
-
-    selectedTheme = cfg?.selectedThemeId ?? cfg?.theme ?? "dark-amber";
-    selectedFont = cfg?.font ?? "sans";
-    syncPopupWithReaderTheme = cfg?.syncPopupWithReaderTheme !== false;
     loaded = true;
+    if (cfg) applyConfig(cfg);
+  }
 
-    if (cfg) {
-      const themeVal = cfg.selectedThemeId ?? cfg.theme ?? "dark-amber";
-      const fontVal = cfg.font ?? "sans";
-      let matchedColorsObj = null;
-      if (isCustomThemeId(themeVal)) {
-        const activeThemeObj = (cfg.customThemes ?? []).find(
-          (t: any) => t.id === themeVal,
-        );
-        if (activeThemeObj) {
-          matchedColorsObj = activeThemeObj.colors;
-        } else if (cfg.customColors) {
-          matchedColorsObj = cfg.customColors;
-        }
-      }
-      syncThemeCache(themeVal, fontVal, matchedColorsObj);
-    }
+  /** Take over the config: account, appearance and theme. */
+  function applyConfig(cfg: ThemeConfig) {
+    config = cfg;
+    hasApiKey = !!cfg.apiKey;
+    username = cfg.username ?? "";
+    customThemes = cfg.customThemes ?? [];
+    selectedTheme = cfg.selectedThemeId ?? cfg.theme ?? "dark-amber";
+    selectedFont = cfg.font ?? "sans";
+    syncPopupWithReaderTheme = cfg.syncPopupWithReaderTheme !== false;
 
+    const custom = isCustomThemeId(selectedTheme)
+      ? (cfg.customThemes ?? []).find((t: any) => t.id === selectedTheme)?.colors ?? cfg.customColors
+      : null;
+    syncThemeCache(selectedTheme, selectedFont, custom ?? null);
     applyInitialTheme(cfg, activeUrl, detectedColors);
   }
 
@@ -320,40 +317,7 @@
         stremioQueue = newVal || [];
       }),
       configStorage.watch((val) => {
-        const v = val as any;
-        if (!v) return;
-        const nextTheme = v.theme ?? "dark-amber";
-        const nextFont = v.font ?? "sans";
-        const useStaticInPageLogo = v.useStaticInPageLogo === true;
-        username = v.username ?? "";
-        hasApiKey = !!v.apiKey;
-        customThemes = v.customThemes ?? [];
-        syncPopupWithReaderTheme = v.syncPopupWithReaderTheme !== false;
-
-        if (isCustomThemeId(nextTheme)) {
-          const themeId = nextTheme
-            .replace("custom_", "")
-            .replace("custom-", "");
-          const targetTheme = customThemes.find(
-            (t: any) => t.id === themeId || t.id === nextTheme,
-          );
-          if (targetTheme) {
-            syncThemeCache(nextTheme, nextFont, targetTheme.colors);
-            applyThemeToDocument("dark-amber", nextFont, targetTheme.colors, {
-              useStaticInPageLogo,
-            });
-          } else {
-            syncThemeCache(nextTheme, nextFont, null);
-            applyThemeToDocument("dark-amber", nextFont, undefined, {
-              useStaticInPageLogo,
-            });
-          }
-        } else {
-          syncThemeCache(nextTheme, nextFont, null);
-          applyThemeToDocument(nextTheme, nextFont, undefined, {
-            useStaticInPageLogo,
-          });
-        }
+        if (val) applyConfig(val);
       })
     ];
 
@@ -421,97 +385,30 @@
   }
 
   async function handleQuickTheme(val: string) {
-    const cfg = (await configStorage.getValue()) as any;
+    const cfg = await configStorage.getValue();
 
     if (val.startsWith("delete-")) {
-      const themeIdToDelete = val.replace("delete-", "");
+      const themeId = val.replace("delete-", "");
       const ok = await confirmModal.confirm(
         "Delete Theme",
         "Are you sure you want to delete this custom theme?",
       );
       if (!ok) return;
-
-      const updatedThemes = (cfg.customThemes ?? []).filter(
-        (t: any) => t.id !== themeIdToDelete,
-      );
-      cfg.customThemes = updatedThemes;
-      customThemes = updatedThemes;
-
-      if (
-        cfg.selectedThemeId === themeIdToDelete ||
-        cfg.theme === themeIdToDelete
-      ) {
-        cfg.theme = "dark-amber";
-        cfg.selectedThemeId = undefined;
-        cfg.customColors = undefined;
-        selectedTheme = "dark-amber";
-        syncThemeCache("dark-amber", selectedFont, null);
-        clearCustomThemeFromDoc();
-        applyThemeToDocument("dark-amber", selectedFont);
-      }
-      await configStorage.setValue(cfg);
+      await updateSettings(withoutCustomTheme(cfg, themeId));
       showStatus("✓ Deleted Theme");
       return;
     }
 
-    selectedTheme = val;
-    const useStaticInPageLogo = cfg?.useStaticInPageLogo === true;
-    let matchedColorsObj = null;
     if (isCustomThemeId(val)) {
-      cfg.theme = val;
-      cfg.selectedThemeId = val;
-      const activeThemeObj = (cfg.customThemes ?? []).find(
-        (t: any) => t.id === val,
-      );
-      if (activeThemeObj) {
-        cfg.customColors = { ...activeThemeObj.colors };
-        matchedColorsObj = activeThemeObj.colors;
-      }
-      await configStorage.setValue(cfg);
-      applyThemeToDocument("dark-amber", selectedFont, activeThemeObj?.colors, {
-        useStaticInPageLogo,
-      });
-      if (activeThemeObj) {
-        applyCustomThemeToDoc(activeThemeObj.colors);
-      }
+      const colors = (cfg.customThemes ?? []).find((t: any) => t.id === val)?.colors;
+      await updateSettings({ theme: val, selectedThemeId: val, ...(colors ? { customColors: { ...colors } } : {}) });
     } else {
-      cfg.theme = val;
-      cfg.selectedThemeId = undefined;
-      cfg.customColors = undefined;
-      await configStorage.setValue(cfg);
-      clearCustomThemeFromDoc();
-      applyThemeToDocument(val, selectedFont, undefined, {
-        useStaticInPageLogo,
-      });
+      await updateSettings({ theme: val, selectedThemeId: null, customColors: null });
     }
-    syncThemeCache(val, selectedFont, matchedColorsObj);
   }
 
   async function handleQuickFont(val: string) {
-    selectedFont = val;
-    const cfg = (await configStorage.getValue()) as any;
-    const useStaticInPageLogo = cfg?.useStaticInPageLogo === true;
-    await configStorage.setValue({ ...cfg, font: val });
-    let matchedColorsObj = null;
-    if (isCustomThemeId(selectedTheme)) {
-      const activeThemeObj = (cfg.customThemes ?? []).find(
-        (t: any) => t.id === selectedTheme,
-      );
-      if (activeThemeObj) {
-        matchedColorsObj = activeThemeObj.colors;
-      }
-      applyThemeToDocument("dark-amber", val, activeThemeObj?.colors, {
-        useStaticInPageLogo,
-      });
-      if (activeThemeObj) {
-        applyCustomThemeToDoc(activeThemeObj.colors);
-      }
-    } else {
-      applyThemeToDocument(selectedTheme, val, undefined, {
-        useStaticInPageLogo,
-      });
-    }
-    syncThemeCache(selectedTheme, val, matchedColorsObj);
+    await updateSettings({ font: val });
   }
 
   /* ── Settings Actions ── */
@@ -616,13 +513,17 @@
 
     const ok = await confirmModal.confirm(
       filter === "all" ? "Clear queue" : `Clear ${label} queue`,
-      `Delete ${filter === "all" ? "all pending logs" : `all pending ${label} logs`} without sending them? This cannot be undone.`,
+      `Delete ${filter === "all" ? "all pending logs" : `all pending ${label} logs`} without sending them?`,
     );
     if (!ok) return;
 
-    if (inScope("video")) await updateVideoQueueAtomic(() => []);
-    if (inScope("reading")) await updateReadingQueueAtomic(() => []);
-    if (inScope("stremio")) await updateStremioQueueAtomic(() => []);
+    const queues = (["video", "reading", "stremio"] as QueueType[]).filter(inScope);
+    try {
+      const token = await clearQueues(queues);
+      undoBar?.offer(token, "Queue cleared");
+    } catch (err) {
+      showStatus(`⚠ ${err instanceof Error ? err.message : err}`, true);
+    }
     await loadData();
   }
 </script>
@@ -709,6 +610,10 @@
 
 <div class="sep"></div>
 
+{#if loaded}
+  <SiteControl url={activeUrl} title={activeTitle} {config} onStatus={showStatus} onOpenSettings={openSettings} />
+{/if}
+
 {#if total > 0}
   <div class="queue-toolbar">
     {#if tabs.length > 0}
@@ -748,6 +653,7 @@
       </button>
     </div>
   </div>
+  <div class="queue-totals">Waiting: {pending}</div>
 {/if}
 
 <div class="queue-container">
@@ -762,7 +668,20 @@
     onStatusMessage={showStatus}
     onConfirm={handleConfirm}
     onRefresh={loadData}
+    onUndoable={(token, label) => undoBar?.offer(token, label)}
+    locked={isSendingAll}
   />
 </div>
 
+<UndoBar bind:this={undoBar} onStatus={showStatus} onUndone={loadData} />
 <ConfirmModal bind:this={confirmModal} />
+
+<style>
+  .queue-totals {
+    flex-shrink: 0;
+    padding: 4px 12px 0;
+    font-size: 11px;
+    color: var(--color-text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+</style>

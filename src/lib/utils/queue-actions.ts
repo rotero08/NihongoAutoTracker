@@ -1,28 +1,29 @@
 /**
  * ── Queue Actions ────────────────────────────────────────────────────────────
  *
- * Everything the popup, the settings page, the background flush and the Trakt
- * import do to a queued item: describe it, edit it, turn it into log payloads
- * and send it. Kept in one place so the four cannot drift apart.
+ * What the popup, the settings page and the Trakt import do to a queued item.
+ * Every change and send goes through the background (`bg`), which is the only
+ * writer of the queues and the only sender.
  */
 
-import { resolveVideoChannelMedia, submitLog, type MediaSearchResult } from '@/lib/api/nihongotracker';
-import { addDebugLog } from '@/lib/storage/debug';
-import {
-  stremioProcessedStorage,
-  updateReadingQueueAtomic,
-  updateStremioQueueAtomic,
-  updateVideoQueueAtomic
-} from '@/lib/storage/queues';
-import type { WatchLogType } from '@/lib/types';
+import type { MediaSearchResult } from '@/lib/api/nihongotracker';
+import { bg } from '@/lib/messaging/client';
+import type { ItemPatch } from '@/lib/messaging/protocol';
+import { readingQueueStorage, stremioQueueStorage, videoQueueStorage } from '@/lib/storage/queues';
+import type { ReadingMediaType, WatchLogType } from '@/lib/types';
 import { getLogTypeLabel, normalizeLogType } from '@/lib/utils/media-type';
 import { stripVideoTitle } from '@/lib/utils/text-parsing';
+import { notify } from '@/lib/utils/toast';
 
 export type QueueType = "video" | "reading" | "stremio";
 
 const UNMATCHED_READING_ID = "web-reading";
-const sumOf = (sessions: any[], field: "secs" | "chars"): number =>
-  sessions.reduce((total, session) => total + (session[field] || 0), 0);
+
+/** Throw the background's reason when a change was refused. */
+function unwrap<T extends { ok: boolean; error?: string }>(reply: T): T {
+  if (!reply.ok) throw new Error(reply.error || "The change could not be saved");
+  return reply;
+}
 
 /** ISO form of a date value, or null when it is not a date. */
 export function toIsoDate(value: unknown): string | null {
@@ -71,45 +72,30 @@ export function getQueueItemSource(item: any, type: QueueType): { label: string;
 
 /* ── Editing an item ──────────────────────────────────────────────────────── */
 
-/**
- * Returns the atomic updater function for the specific queue type with unified casting.
- */
-export function getUpdater(type: QueueType): (modifier: (currentQueue: any[]) => any[] | Promise<any[]>) => Promise<any[]> {
-  if (type === "reading") return updateReadingQueueAtomic as any;
-  if (type === "stremio") return updateStremioQueueAtomic as any;
-  return updateVideoQueueAtomic as any;
+/** Remove an item; returns the token for `undoQueueChange`. */
+export async function removeQueueItem(type: QueueType, id: string): Promise<string | undefined> {
+  const reply = await bg({ action: "QUEUE_REMOVE_ITEMS", items: [{ queue: type, itemId: id }] });
+  unwrap(reply);
+  return reply.ok ? reply.undoToken : undefined;
 }
 
-/**
- * Apply `mutate` to a detached copy of one queue item, inside a transaction.
- * Returning null removes the item; returning nothing keeps the mutated copy.
- */
-export async function updateQueueItem(
-  type: QueueType,
-  id: string,
-  mutate: (item: any) => any | null | void,
-): Promise<void> {
-  await getUpdater(type)((queue) => {
-    const idx = queue.findIndex((x) => x.id === id);
-    if (idx === -1) return queue;
-
-    const draft = JSON.parse(JSON.stringify(queue[idx]));
-    const result = mutate(draft);
-
-    const next = [...queue];
-    if (result === null) next.splice(idx, 1);
-    else next[idx] = result ?? draft;
-    return next;
-  });
+/** Empty whole queues; returns the token for `undoQueueChange`. */
+export async function clearQueues(queues: QueueType[]): Promise<string | undefined> {
+  const reply = await bg({ action: "QUEUE_CLEAR", queues });
+  unwrap(reply);
+  return reply.ok ? reply.undoToken : undefined;
 }
 
-export async function removeQueueItem(type: QueueType, id: string): Promise<void> {
-  await getUpdater(type)((queue) => queue.filter((x) => x.id !== id));
+export async function undoQueueChange(token: string): Promise<void> {
+  unwrap(await bg({ action: "QUEUE_UNDO", token }));
 }
 
+const LINK_FIELDS = ["mediaId", "mediaData"];
+const PATCH_FIELDS = ["title", "description", "contentTitleNative", "time", "chars", "pages", "volume", "episodes", "date"];
+
 /**
- * Persists multiple field updates atomically to the database.
- * A field set to `undefined` is removed.
+ * Persists field changes of an item. Fields of a catalogue match go together as
+ * one link or unlink; a field set to `undefined` is removed only there.
  */
 export async function persistFields(
   id: string,
@@ -117,12 +103,24 @@ export async function persistFields(
   fields: Record<string, any>,
   onRefresh: () => void
 ) {
-  await updateQueueItem(type, id, (item) => {
-    for (const [key, value] of Object.entries(fields)) {
-      if (value === undefined) delete item[key];
-      else item[key] = value;
+  if (LINK_FIELDS.some((key) => key in fields)) {
+    const unlinking = fields.mediaData === undefined
+      && (fields.mediaId === undefined || fields.mediaId === UNMATCHED_READING_ID);
+    unwrap(await bg(unlinking
+      ? { action: "QUEUE_UNLINK", queue: type, itemId: id }
+      : { action: "QUEUE_LINK", queue: type, itemId: id, fields }));
+  } else {
+    if ("logType" in fields) {
+      unwrap(await bg({ action: "QUEUE_SET_LOG_TYPE", itemId: id, logType: fields.logType }));
     }
-  });
+    const patch: Record<string, unknown> = {};
+    for (const key of PATCH_FIELDS) {
+      if (fields[key] !== undefined) patch[key] = fields[key];
+    }
+    if (Object.keys(patch).length > 0) {
+      unwrap(await bg({ action: "QUEUE_EDIT_ITEM", queue: type, itemId: id, patch: patch as ItemPatch }));
+    }
+  }
   onRefresh();
 }
 
@@ -148,13 +146,18 @@ export async function handleUnlink(
   onRefresh: () => void,
   onStatusMessage: (msg: string, err?: boolean) => void
 ) {
-  await persistFields(
-    id,
-    type,
-    { mediaId: type === "reading" ? UNMATCHED_READING_ID : undefined, mediaData: undefined },
-    onRefresh,
-  );
-  onStatusMessage("✓ Match unlinked");
+  const reply = await bg({ action: "QUEUE_UNLINK", queue: type, itemId: id });
+  onRefresh();
+  if (reply.ok) onStatusMessage("✓ Match unlinked");
+  else onStatusMessage(`⚠ ${reply.error}`, true);
+}
+
+/** A reading match keeps the kind of the picked entry, else the item's. */
+function readingMatchType(item: any, result: MediaSearchResult): ReadingMediaType {
+  const picked = String(result.type ?? "").toLowerCase();
+  if (picked === "manga" || picked === "light-novel" || picked === "vn") return picked;
+  const current = item.mediaType;
+  return current && current !== "reading" ? current : "light-novel";
 }
 
 /**
@@ -183,6 +186,10 @@ export function buildMatchFields(item: any, type: QueueType, result: MediaSearch
     mediaData,
   };
 
+  if (type === "reading") {
+    mediaData.type = readingMatchType(item, result);
+  }
+
   if (type === "stremio") {
     // The picked entry decides the log type: choosing a movie makes this a movie log.
     const logType = normalizeLogType(result.type, normalizeLogType(item.logType));
@@ -204,23 +211,17 @@ export function buildMatchFields(item: any, type: QueueType, result: MediaSearch
  * another type points at the wrong catalogue, so it is dropped.
  */
 export async function changeStremioLogType(item: any, logType: WatchLogType, onRefresh: () => void) {
-  await updateQueueItem("stremio", item.id, (draft) => {
-    const linkedType = normalizeLogType(draft.mediaData?.type, normalizeLogType(draft.logType));
-    draft.logType = logType;
-    if (linkedType !== logType) {
-      delete draft.mediaId;
-      delete draft.mediaData;
-    }
-  });
+  unwrap(await bg({ action: "QUEUE_SET_LOG_TYPE", itemId: item.id, logType }));
   onRefresh();
 }
 
-/**
- * Edit one session of an item and bring the item's totals along.
- *
- * Totals follow the sum of their sessions, unless the user typed a higher
- * total by hand — that override is left alone.
- */
+const queueStores = {
+  video: videoQueueStorage,
+  reading: readingQueueStorage,
+  stremio: stremioQueueStorage,
+};
+
+/** Edit one session of an item; its totals follow. */
 export async function editQueueSession(
   itemId: string,
   type: QueueType,
@@ -229,57 +230,27 @@ export async function editQueueSession(
   value: unknown,
   onRefresh: () => void,
 ) {
-  const isRead = type === "reading";
+  const items: any[] = (await queueStores[type].getValue()) ?? [];
+  const session = items.find((x) => x.id === itemId)?.sessions?.[sessionIdx];
+  if (!session) return;
 
-  await updateQueueItem(type, itemId, (entry) => {
-    const session = entry.sessions?.[sessionIdx];
-    if (!session) return;
+  const patch: { mins?: number; chars?: number; date?: string } = {};
+  if (field === "chars") patch.chars = Math.max(0, Number(value) || 0);
+  else if (field === "mins") patch.mins = Math.max(1, Number(value) || 1);
+  else patch.date = toIsoDate(value) ?? undefined;
 
-    const sumMinsBefore = Math.max(1, Math.round(sumOf(entry.sessions, "secs") / 60));
-    const sumCharsBefore = sumOf(entry.sessions, "chars");
-
-    if (field === "chars") {
-      session.chars = Math.max(0, Number(value) || 0);
-    } else if (field === "mins") {
-      session.secs = Math.max(1, Number(value) || 1) * 60;
-    } else {
-      session.date = toIsoDate(value) ?? session.date;
-    }
-
-    const sumSecs = sumOf(entry.sessions, "secs");
-
-    if (isRead) {
-      // Reading items keep their total in seconds.
-      const minutes = Math.max(1, Math.round((entry.time || 0) / 60));
-      if (minutes <= sumMinsBefore) entry.time = sumSecs;
-      if (Number(entry.chars || 0) <= sumCharsBefore) entry.chars = sumOf(entry.sessions, "chars");
-    } else if (type === "stremio") {
-      entry.time = Math.max(1, Math.round(sumSecs / 60));
-    } else if ((entry.time || 0) <= sumMinsBefore) {
-      entry.time = Math.round(sumSecs / 60);
-    }
-  });
+  unwrap(await bg({ action: "QUEUE_EDIT_SESSION", queue: type, itemId, sessionId: session.id, patch }));
   onRefresh();
 }
 
 /**
  * Remove sessions from a queue entry; the entry goes with its last session.
+ * Returns the token for `undoQueueChange`.
  */
-export async function removeSessionsFromQueue(itemId: string, sessionIds: string[], type: QueueType) {
-  const removed = new Set(sessionIds);
-
-  await updateQueueItem(type, itemId, (entry) => {
-    entry.sessions = (entry.sessions ?? []).filter((s: any) => !removed.has(s.id));
-    if (entry.sessions.length === 0) return null;
-
-    const totalSecs = sumOf(entry.sessions, "secs");
-    entry.time = type === "reading" ? totalSecs : Math.round(totalSecs / 60);
-    if (type === "reading") {
-      entry.chars = sumOf(entry.sessions, "chars");
-    } else if (type === "stremio") {
-      entry.episodes = entry.sessions.length;
-    }
-  });
+export async function removeSessionsFromQueue(itemId: string, sessionIds: string[], type: QueueType): Promise<string | undefined> {
+  const reply = await bg({ action: "QUEUE_REMOVE_SESSIONS", queue: type, itemId, sessionIds });
+  unwrap(reply);
+  return reply.ok ? reply.undoToken : undefined;
 }
 
 /**
@@ -291,144 +262,9 @@ export async function removeSessionFromQueue(
   type: QueueType,
   onRefresh: () => void
 ) {
-  await removeSessionsFromQueue(itemId, [sessionId], type);
+  const token = await removeSessionsFromQueue(itemId, [sessionId], type);
   onRefresh();
-}
-
-/**
- * Ensures a queued video contains its resolved channel metadata.
- */
-export async function ensureVideoMediaData(item: any): Promise<any> {
-  const channelId = item.channelId || item.mediaData?.channelId;
-  const channelTitle = item.mediaData?.channelTitle || item.channelTitle || item.contentTitleNative;
-  if (item.mediaData?.channelImage && item.mediaData?.channelDescription) return item.mediaData;
-  if (!channelId && !channelTitle) return item.mediaData;
-
-  const media = await resolveVideoChannelMedia({ channelId, channelTitle });
-  return {
-    ...(item.mediaData || {}),
-    channelId: media.channelId || channelId || "web-video",
-    channelTitle: media.channelTitle || channelTitle || item.contentTitleNative,
-    ...(media.channelImage ? { channelImage: media.channelImage } : {}),
-    ...(media.channelDescription ? { channelDescription: media.channelDescription } : {}),
-  };
-}
-
-/**
- * Marks imported Trakt history items as processed in database.
- */
-export async function markStremioProcessed(item: any) {
-  const processed = new Set(await stremioProcessedStorage.getValue());
-  const sizeBefore = processed.size;
-  for (const historyId of [item.traktHistoryId, ...(item.traktHistoryIds ?? [])]) {
-    if (historyId) processed.add(String(historyId));
-  }
-  if (processed.size === sizeBefore) return;
-  await stremioProcessedStorage.setValue([...processed].slice(-5000));
-}
-
-/* ── Turning an item into log payloads ────────────────────────────────────── */
-
-function resolveMediaId(item: any, type: QueueType): string {
-  if (type === "reading") return item.mediaId || UNMATCHED_READING_ID;
-  if (type === "stremio") return item.mediaId || item.mediaData?.contentId || `trakt:${item.traktHistoryId}`;
-  return item.mediaData?.channelId || item.channelId || "web-video";
-}
-
-function resolveDescription(item: any, type: QueueType, titleValue?: string): string {
-  if (titleValue) return titleValue;
-  if (type === "stremio") {
-    return item.mediaData?.contentTitleNative || item.contentTitleNative || item.description || "Unknown Title";
-  }
-  return item.description || item.contentTitleNative || "Unknown Title";
-}
-
-/** The one place a queue item becomes a NihongoTracker log payload. */
-function buildPayload(
-  item: any,
-  type: QueueType,
-  part: { description: string; time: number; date: unknown; chars: number; episodes: number },
-): any {
-  const isRead = type === "reading";
-  const payload: any = {
-    type: type === "stremio" ? normalizeLogType(item.logType) : type,
-    description: type === "video" ? stripVideoTitle(part.description) : part.description,
-    time: part.time,
-    date: toIsoDate(part.date) ?? new Date().toISOString(),
-    chars: isRead ? part.chars : 0,
-    episodes: part.episodes,
-    pages: 0,
-    unknownDate: false,
-    private: !!item.private,
-    mediaId: resolveMediaId(item, type),
-    mediaData: item.mediaData || {},
-  };
-  if (isRead) {
-    payload.volume = Math.max(1, Number(item.volume || 1));
-  }
-  return payload;
-}
-
-/** NihongoTracker counts every watched log in episodes; a movie is one episode. */
-const countsEpisodes = (_item: any, type: QueueType) => type === "stremio";
-
-const sessionMinutes = (session: any) => Math.max(1, Math.round((session.secs || 0) / 60));
-
-/**
- * Payloads for an item, plus the session each one was built from.
- * `sessionIds` is empty when the item goes out as a single log.
- */
-function planItemPayloads(
-  current: any,
-  type: QueueType,
-  titleValue?: string,
-): { payloads: any[]; sessionIds: string[] } {
-  const isRead = type === "reading";
-  const sessions: any[] = current.sessions ?? [];
-  const displayMins = isRead
-    ? Math.max(1, Math.round((current.time || 0) / 60))
-    : current.time || 0;
-  const sumSecs = sumOf(sessions, "secs");
-  const sumChars = isRead ? sumOf(sessions, "chars") : 0;
-  const withEpisodes = countsEpisodes(current, type);
-  const description = resolveDescription(current, type, titleValue);
-
-  // A total edited by hand no longer matches its sessions, so it is sent as one log.
-  const hasOverride = isRead
-    ? Number(current.chars || 0) > sumChars || displayMins > Math.max(1, Math.round(sumSecs / 60))
-    : displayMins > Math.round(sumSecs / 60)
-      || (withEpisodes && Number(current.episodes || sessions.length) !== sessions.length);
-
-  if (sessions.length > 1 && !hasOverride) {
-    return {
-      payloads: sessions.map((session) => buildPayload(current, type, {
-        description,
-        time: sessionMinutes(session),
-        date: session.date,
-        chars: session.chars || 0,
-        episodes: withEpisodes ? 1 : 0,
-      })),
-      sessionIds: sessions.map((session) => session.id),
-    };
-  }
-
-  return {
-    payloads: [buildPayload(current, type, {
-      description,
-      time: displayMins,
-      date: sessions[0]?.date ?? current.date,
-      chars: current.chars || 0,
-      episodes: withEpisodes ? Math.max(1, Number(current.episodes) || 1) : 0,
-    })],
-    sessionIds: [],
-  };
-}
-
-/**
- * Compile unified, single-item session listings into formatted tracker payloads.
- */
-export function getItemPayloads(current: any, type: QueueType, titleValue?: string): any[] {
-  return planItemPayloads(current, type, titleValue).payloads;
+  return token;
 }
 
 /* ── Sending ──────────────────────────────────────────────────────────────── */
@@ -443,81 +279,58 @@ export interface QueueSubmitResult {
 }
 
 /**
- * Send an item and settle the queue: the item is removed when everything went
- * through, and when only some of its sessions did, exactly those are removed —
- * so retrying can never log the same session twice.
+ * Send an item. The background removes what was accepted, so retrying can never
+ * log the same session twice.
+ *
+ * @param options.title - Title typed in the card but not saved yet
+ * @param options.auto - Retried later when the server cannot be reached
  */
 export async function submitQueueItem(
   item: any,
   type: QueueType,
-  options: { title?: string; silent?: boolean } = {},
+  options: { title?: string; silent?: boolean; auto?: boolean } = {},
 ): Promise<QueueSubmitResult> {
-  const { payloads, sessionIds } = planItemPayloads(item, type, options.title);
-  const sentSessionIds: string[] = [];
-  const outcome: QueueSubmitResult = { ok: true, sent: 0, failed: 0 };
+  const fail = (error: string, status?: number): QueueSubmitResult => {
+    if (!options.silent) notify("Error", `Log failed: ${error.slice(0, 100)}`);
+    return { ok: false, sent: 0, failed: 1, error, status };
+  };
 
-  for (const [index, payload] of payloads.entries()) {
-    const result = await submitLog(payload, options.silent);
-    if (result?.success) {
-      outcome.sent++;
-      if (sessionIds[index]) sentSessionIds.push(sessionIds[index]);
-    } else {
-      outcome.ok = false;
-      outcome.failed++;
-      outcome.error = result?.error || "Unknown error";
-      outcome.status = result?.status;
-      await addDebugLog("ERROR", "Queue", `Log submission failed: ${payload.description}`, outcome.error);
-    }
+  const title = options.title?.trim();
+  if (title && title !== getQueueItemTitle(item, type) && title !== item.description) {
+    const edit = await bg({ action: "QUEUE_EDIT_ITEM", queue: type, itemId: item.id, patch: { title } });
+    if (!edit.ok) return fail(edit.error);
   }
 
-  if (outcome.ok) {
-    await removeQueueItem(type, item.id);
-  } else if (sentSessionIds.length > 0) {
-    await removeSessionsFromQueue(item.id, sentSessionIds, type);
+  const reply = await bg({ action: "QUEUE_SEND", targets: [{ queue: type, itemId: item.id }], auto: options.auto });
+  if (!reply.ok) return fail(reply.error, reply.status);
+
+  const result: QueueSubmitResult = {
+    ok: reply.failed === 0,
+    sent: reply.sent,
+    failed: reply.failed,
+    error: reply.errors[0],
+    status: reply.status,
+  };
+  if (!options.silent) {
+    if (result.failed > 0) notify("Error", `Log failed: ${(result.error ?? "").slice(0, 100)}`);
+    else if (result.sent > 0) notify("Success", "Log sent to NihongoTracker!");
   }
-  return outcome;
+  return result;
 }
 
-/**
- * Send every item of the given queues. Each item is settled as soon as it is
- * sent, so closing the popup midway leaves nothing that would be sent again.
- */
+/** Send every item of the given queues in one batch. */
 export async function sendAllQueued(
   queues: { reading: any[]; video: any[]; stremio: any[] },
 ): Promise<{ sent: number; failed: number }> {
-  const totals = { sent: 0, failed: 0 };
-  const batches: Array<[QueueType, any[]]> = [
-    ["reading", queues.reading],
-    ["video", queues.video],
-    ["stremio", queues.stremio],
-  ];
-
-  for (const [type, items] of batches) {
-    for (const queued of items) {
-      try {
-        let item = queued;
-        if (type === "video") {
-          try {
-            item = { ...queued, mediaData: await ensureVideoMediaData(queued) };
-          } catch (err) {
-            // Channel artwork is optional; the log is still valid without it.
-            await addDebugLog("WARN", "Queue", "Could not resolve channel metadata before sending", err);
-          }
-        }
-        const result = await submitQueueItem(item, type, { silent: true });
-        totals.sent += result.sent;
-        totals.failed += result.failed;
-      } catch (err) {
-        totals.failed++;
-        await addDebugLog("ERROR", "Queue", `Failed to send queued ${type} item`, err);
-      }
-    }
-  }
-  return totals;
+  const targets = (["reading", "video", "stremio"] as const)
+    .flatMap((queue) => queues[queue].map((item) => ({ queue, itemId: item.id as string })));
+  if (targets.length === 0) return { sent: 0, failed: 0 };
+  const reply = await bg({ action: "QUEUE_SEND", targets });
+  return reply.ok ? { sent: reply.sent, failed: reply.failed } : { sent: 0, failed: targets.length };
 }
 
 /**
- * Centralized transactional helper to submit a single session of a queue entry directly.
+ * Submit a single session of a queue entry.
  */
 export async function sendSessionFromQueue(
   item: any,
@@ -529,19 +342,8 @@ export async function sendSessionFromQueue(
   const session = item.sessions?.[sessionIdx];
   if (!session) return;
 
-  const payload = buildPayload(item, type, {
-    description: resolveDescription(item, type),
-    time: sessionMinutes(session),
-    date: session.date,
-    chars: session.chars || 0,
-    episodes: countsEpisodes(item, type) ? 1 : 0,
-  });
-
-  const result = await submitLog(payload, true);
-  if (result?.success) {
-    await removeSessionFromQueue(item.id, session.id, type, onRefresh);
-    onStatusMessage("✓ Session logged successfully");
-  } else {
-    onStatusMessage(`⚠ Failed: ${result?.error || "Unknown error"}`, true);
-  }
+  const reply = await bg({ action: "QUEUE_SEND", targets: [{ queue: type, itemId: item.id, sessionId: session.id }] });
+  onRefresh();
+  if (reply.ok && reply.failed === 0) onStatusMessage("✓ Session logged successfully");
+  else onStatusMessage(`⚠ Failed: ${(reply.ok ? reply.errors[0] : reply.error) || "Unknown error"}`, true);
 }

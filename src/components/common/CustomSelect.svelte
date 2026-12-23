@@ -38,14 +38,32 @@
     }
 
     let container: HTMLDivElement;
+    let trigger: HTMLButtonElement;
     function handleWindowClick(e: MouseEvent) {
         if (container && !container.contains(e.target as Node)) {
             isOpen = false;
         }
     }
+
+    /* Escape closes the list, the arrows move through it. */
+    function handleWindowKeydown(e: KeyboardEvent) {
+        if (!isOpen || !container?.contains(e.target as Node)) return;
+        if (e.key === "Escape") {
+            e.preventDefault();
+            isOpen = false;
+            trigger.focus();
+        } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            const items = [...container.querySelectorAll<HTMLElement>(".select-option")];
+            const current = items.indexOf(document.activeElement as HTMLElement);
+            const step = e.key === "ArrowDown" ? 1 : -1;
+            const next = current === -1 && step === -1 ? items.length - 1 : (current + step + items.length) % items.length;
+            items[next]?.focus();
+        }
+    }
 </script>
 
-<svelte:window onclick={handleWindowClick} />
+<svelte:window onclick={handleWindowClick} onkeydown={handleWindowKeydown} />
 
 <div class="custom-select-container" class:compact bind:this={container}>
     {#if label}
@@ -55,6 +73,10 @@
         <button
             type="button"
             class="select-trigger"
+            bind:this={trigger}
+            aria-haspopup="true"
+            aria-expanded={isOpen}
+            aria-label={label ? `${label}: ${activeOption?.label ?? ""}` : undefined}
             onclick={() => (isOpen = !isOpen)}
         >
             <span>{activeOption?.label || ""}</span>

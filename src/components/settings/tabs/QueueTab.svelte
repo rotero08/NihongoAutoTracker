@@ -9,7 +9,10 @@
   import { videoQueueStorage, readingQueueStorage, stremioQueueStorage } from "@/lib/storage/queues";
   import { configStorage } from "@/lib/storage/config";
   import SettingsQueueItem from "./SettingsQueueItem.svelte";
-  import { getUpdater, sendAllQueued, type QueueType } from "@/lib/utils/queue-actions";
+  import UndoBar from "@/components/common/UndoBar.svelte";
+  import { patchConfig } from "@/lib/api/nihongotracker";
+  import { addTotals, formatTotals, pendingTotals } from "@/lib/ui/queue-view";
+  import { clearQueues, sendAllQueued, type QueueType } from "@/lib/utils/queue-actions";
 
   interface Props {
     onStatus: (msg: string, err?: boolean) => void;
@@ -30,8 +33,11 @@
   type QueueFilter = "all" | QueueType;
   let currentFilter = $state<QueueFilter>("all");
   let autoSendEOD = $state(false);
-  let showTotalInBadge = $state(true); // Control setting for combined dynamic toolbar badge count
+  let showQueueCount = $state(true);
+  /** A confirmation was turned off with "Don't warn me again". */
+  let warningsOff = $state(false);
   let isSendingAll = $state(false);
+  let undoBar = $state<UndoBar | undefined>(undefined);
 
   const filteredReading = $derived(
     currentFilter === "all" || currentFilter === "reading" ? readingQueue : [],
@@ -43,6 +49,15 @@
     currentFilter === "all" || currentFilter === "stremio" ? stremioQueue : [],
   );
   const total = $derived(videoQueue.length + readingQueue.length + stremioQueue.length);
+  const pending = $derived(
+    formatTotals(
+      addTotals(
+        pendingTotals(filteredReading, "reading"),
+        pendingTotals(filteredVideo, "video"),
+        pendingTotals(filteredStremio, "stremio"),
+      ),
+    ),
+  );
 
   /** A tab per queue that has something in it; "All" only earns its place next to two of them. */
   const tabs = $derived.by(() => {
@@ -72,35 +87,55 @@
       videoQueueStorage.getValue(),
       readingQueueStorage.getValue(),
       stremioQueueStorage.getValue(),
-      configStorage.getValue() as Promise<any>,
+      configStorage.getValue(),
     ]);
 
     videoQueue = video;
     readingQueue = reading;
     stremioQueue = stremio;
     autoSendEOD = cfg.autoSendEndOfDay ?? false;
-    showTotalInBadge = cfg.showTotalInBadge !== false;
-    onQueueCountChange(total);
+    showQueueCount = (cfg.showQueueCountOnIcon ?? cfg.showTotalInBadge) !== false;
+    warningsOff = cfg.warnSendAll === false || cfg.warnUnmatched === false;
+    /* Not `total`: the tab may be gone by now, and its derived values with it. */
+    onQueueCountChange(video.length + reading.length + stremio.length);
   }
 
-  async function toggleEOD() {
-    const cfg = (await configStorage.getValue()) as any;
-    await configStorage.setValue({ ...cfg, autoSendEndOfDay: autoSendEOD });
-    onStatus(
+  async function saveSetting(patch: Record<string, boolean>, message: string) {
+    try {
+      await patchConfig(patch);
+      onStatus(message);
+    } catch (err) {
+      onStatus(`⚠ ${err instanceof Error ? err.message : err}`, true);
+      await load();
+    }
+  }
+
+  function toggleEOD() {
+    return saveSetting(
+      { autoSendEndOfDay: autoSendEOD },
       autoSendEOD ? "✓ End-of-day sending on" : "✓ End-of-day sending off",
     );
   }
 
-  async function toggleBadgeOption() {
-    const cfg = (await configStorage.getValue()) as any;
-    await configStorage.setValue({ ...cfg, showTotalInBadge });
-    onStatus(
-      showTotalInBadge ? "✓ Icon count on" : "✓ Icon count off",
+  async function restoreWarnings() {
+    try {
+      await patchConfig({ warnSendAll: null, warnUnmatched: null });
+      onStatus("✓ Warnings restored");
+    } catch (err) {
+      onStatus(`⚠ ${err instanceof Error ? err.message : err}`, true);
+    }
+    await load();
+  }
+
+  function toggleQueueCount() {
+    return saveSetting(
+      { showQueueCountOnIcon: showQueueCount },
+      showQueueCount ? "✓ Icon count on" : "✓ Icon count off",
     );
   }
 
   async function sendAll() {
-    const cfg = (await configStorage.getValue()) as any;
+    const cfg = await configStorage.getValue();
     // Captured up front: the selected tab falls back to "All" as soon as its
     // queue empties, which must not widen what is being sent.
     const inScope = (type: QueueType) => currentFilter === "all" || currentFilter === type;
@@ -146,36 +181,56 @@
     const filter = currentFilter;
     const ok = await onConfirm(
       filter === "all" ? "Clear queue" : `Clear ${filterLabel} queue`,
-      `Delete ${scopeText} without sending them? This cannot be undone.`,
+      `Delete ${scopeText} without sending them?`,
     );
     if (!ok) return;
-    for (const type of ["video", "reading", "stremio"] as QueueType[]) {
-      if (filter === "all" || filter === type) {
-        await getUpdater(type)(() => []);
-      }
+    const queues = (["video", "reading", "stremio"] as QueueType[]).filter(
+      (type) => filter === "all" || filter === type,
+    );
+    try {
+      const token = await clearQueues(queues);
+      undoBar?.offer(token, "Queue cleared");
+    } catch (err) {
+      onStatus(`⚠ ${err instanceof Error ? err.message : err}`, true);
     }
-    onStatus("✓ Queue cleared");
     await load();
   }
 
   let unwatches: (() => void)[] = [];
+  /** A change arrived while a field was being edited. */
+  let stale = false;
+
+  const isTyping = () => {
+    const el = document.activeElement;
+    return el instanceof HTMLInputElement && !["checkbox", "radio", "button"].includes(el.type);
+  };
+
+  // Reload on outside changes, but never under the user's cursor mid-edit.
+  function reloadUnlessEditing() {
+    if (isTyping()) stale = true;
+    else load();
+  }
+
+  function reloadAfterEditing() {
+    if (!stale) return;
+    setTimeout(() => {
+      if (!stale || isTyping()) return;
+      stale = false;
+      load();
+    });
+  }
 
   onMount(() => {
     load();
-
-    // Reload on outside changes, but never under the user's cursor mid-edit.
-    const reloadUnlessEditing = () => {
-      const focusedTag = document.activeElement?.tagName;
-      if (focusedTag === "INPUT" || focusedTag === "SELECT") return;
-      load();
-    };
     unwatches = [readingQueueStorage, videoQueueStorage, stremioQueueStorage].map((queue) =>
       queue.watch(reloadUnlessEditing),
     );
+    document.addEventListener("focusout", reloadAfterEditing);
   });
 
   onDestroy(() => {
     unwatches.forEach((unwatch) => unwatch());
+    document.removeEventListener("focusout", reloadAfterEditing);
   });
 </script>
 
@@ -184,12 +239,14 @@
   {#if total > 0}
     <div class="tab-actions" id="queue-actions">
       <button
+        type="button"
         id="clear-all-btn"
         class="btn btn-ghost btn-sm"
         onclick={clearAll}
         disabled={isSendingAll}>{currentFilter === "all" ? "Clear" : `Clear ${filterLabel}`}</button
       >
       <button
+        type="button"
         id="send-all-btn"
         class="btn btn-amber btn-sm"
         onclick={sendAll}
@@ -200,7 +257,7 @@
 </div>
 <p class="hint">
   Logs wait here until you send them, so you can fix a title, a duration or a match first.
-  A total follows its sessions unless you type a higher one yourself.
+  A total follows its sessions; a number you type yourself is kept and sent as typed.
 </p>
 
 <div class="field">
@@ -225,20 +282,27 @@
   <label class="toggle">
     <input
       type="checkbox"
-      id="show-total-in-badge"
+      id="show-queue-count"
       class="toggle-chk"
-      bind:checked={showTotalInBadge}
-      onchange={toggleBadgeOption}
+      bind:checked={showQueueCount}
+      onchange={toggleQueueCount}
     />
     <span class="toggle-track"><span class="toggle-thumb"></span></span>
     <span class="toggle-text">Show the number of queued logs on the toolbar icon</span>
   </label>
 </div>
+{#if warningsOff}
+  <p class="hint">
+    Some confirmations before sending are turned off.
+    <button type="button" class="restore-warnings" onclick={restoreWarnings}>Restore warnings</button>
+  </p>
+{/if}
 
 {#if tabs.length > 0}
   <div class="queue-tabs" role="tablist">
     {#each tabs as tab (tab.id)}
       <button
+        type="button"
         class="q-tab"
         class:active={currentFilter === tab.id}
         role="tab"
@@ -249,6 +313,9 @@
       </button>
     {/each}
   </div>
+{/if}
+{#if total > 0}
+  <p class="pending-totals">Waiting: {pending}</p>
 {/if}
 
 <div id="queue-list">
@@ -268,18 +335,37 @@
     </div>
   {:else}
     {#each filteredReading as item (item.id)}
-      <SettingsQueueItem {item} type="reading" {onStatus} {onConfirm} onRefresh={load} />
+      <SettingsQueueItem {item} type="reading" locked={isSendingAll} {onStatus} {onConfirm} onRefresh={load} onUndoable={(t, l) => undoBar?.offer(t, l)} />
     {/each}
     {#each filteredVideo as item (item.id)}
-      <SettingsQueueItem {item} type="video" {onStatus} {onConfirm} onRefresh={load} />
+      <SettingsQueueItem {item} type="video" locked={isSendingAll} {onStatus} {onConfirm} onRefresh={load} onUndoable={(t, l) => undoBar?.offer(t, l)} />
     {/each}
     {#each filteredStremio as item (item.id)}
-      <SettingsQueueItem {item} type="stremio" {onStatus} {onConfirm} onRefresh={load} />
+      <SettingsQueueItem {item} type="stremio" locked={isSendingAll} {onStatus} {onConfirm} onRefresh={load} onUndoable={(t, l) => undoBar?.offer(t, l)} />
     {/each}
   {/if}
 </div>
 
+<UndoBar bind:this={undoBar} {onStatus} onUndone={load} />
+
 <style>
+  .restore-warnings {
+    background: none;
+    border: none;
+    padding: 0;
+    font-family: inherit;
+    font-size: inherit;
+    color: var(--color-accent);
+    text-decoration: underline;
+    cursor: pointer;
+  }
+  .pending-totals {
+    margin-bottom: 10px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--color-text-muted);
+    font-variant-numeric: tabular-nums;
+  }
   #queue-list {
     display: flex;
     flex-direction: column;

@@ -2,14 +2,40 @@
   ── SearchDropdown.svelte ────────────────────────────────────────────────────
   Catalogue search dropdown for queue items: AniList novels/manga for reading
   items, and anime, TV shows or movies for watched ones.
-  Shows search results when the user types in the title field.
+  Shows search results when the user types in the title field. The field keeps
+  the focus: it passes arrow keys, Enter and Escape to `handleKey`.
 -->
 <script lang="ts">
-  import { searchAniList } from "@/lib/api/anilist";
   import { searchMedia, type MediaSearchResult } from "@/lib/api/nihongotracker";
+  import { searchReadingMedia } from "@/lib/nt/reads";
+  import type { ReadingMediaType } from "@/lib/types";
   import type { WatchSearchType } from "@/lib/utils/media-type";
 
   type SearchType = "reading" | WatchSearchType;
+
+  /** Callback when a result is selected */
+  interface Props {
+    /** Id of the list, for the field's `aria-controls`. */
+    id: string;
+    onSelect: (result: MediaSearchResult) => void;
+    searchType?: SearchType;
+    /** Reading items: manga are searched as manga, the rest as novels. */
+    mediaType?: ReadingMediaType;
+    /** A line under the results. */
+    hint?: string;
+    expanded?: boolean;
+    /** Id of the highlighted result, for `aria-activedescendant`. */
+    activeId?: string;
+  }
+  let {
+    id,
+    onSelect,
+    searchType = "reading",
+    mediaType = "light-novel",
+    hint = "",
+    expanded = $bindable(false),
+    activeId = $bindable(undefined),
+  }: Props = $props();
 
   /** Whether the dropdown is open */
   let open = $state(false);
@@ -19,21 +45,19 @@
   let loading = $state(false);
   /** Error state */
   let error = $state(false);
+  let active = $state(-1);
 
   // Dynamic orientation bounds checker
   let dropdownEl = $state<HTMLDivElement | undefined>(undefined);
   let renderUpwards = $state(false);
 
   // Tracks the last query to prevent late-returning network requests
-  let activeQueryToken = $state(0);
+  let activeQueryToken = 0;
 
-  /** Callback when a result is selected */
-  interface Props {
-    onSelect: (result: MediaSearchResult) => void;
-    searchType?: SearchType;
-    onMouseDown?: () => void;
-  }
-  let { onSelect, searchType = "reading", onMouseDown }: Props = $props();
+  $effect(() => {
+    expanded = open;
+    activeId = open && active >= 0 ? `${id}-${active}` : undefined;
+  });
 
   $effect(() => {
     if (open && dropdownEl) {
@@ -56,7 +80,7 @@
    */
   export async function search(query: string, type: SearchType = searchType) {
     if (query.length < 2) {
-      open = false;
+      close();
       return;
     }
 
@@ -65,13 +89,14 @@
 
     loading = true;
     error = false;
+    active = -1;
     open = true;
 
     try {
       const searchResults =
         type !== "reading"
           ? await searchMedia({ search: query, type, perPage: 5 })
-          : await searchAniList(query, 5);
+          : await searchReadingMedia(query, mediaType);
 
       // Guard clause: Discard if a newer search query has already been executed
       if (currentToken !== activeQueryToken) return;
@@ -79,8 +104,9 @@
       results = searchResults;
       loading = false;
     } catch {
-      // Shown to the user as "Failed" in the dropdown itself.
+      // Shown in the dropdown itself, apart from an empty result.
       if (currentToken !== activeQueryToken) return;
+      results = [];
       error = true;
       loading = false;
     }
@@ -89,16 +115,37 @@
   /** Close the dropdown and invalidate active requests */
   export function close() {
     open = false;
+    active = -1;
     activeQueryToken++; // Invalidate any running network callbacks
   }
 
-  /** Show existing results */
-  export function showIfHasResults() {
-    if (results.length > 0) open = true;
+  /** Arrows move through the results, Enter picks one, Escape closes the list. */
+  export function handleKey(event: KeyboardEvent): boolean {
+    if (!open) return false;
+    if (event.key === "Escape") {
+      close();
+    } else if (loading || error || results.length === 0) {
+      return false;
+    } else if (event.key === "ArrowDown") {
+      highlight((active + 1) % results.length);
+    } else if (event.key === "ArrowUp") {
+      highlight(active <= 0 ? results.length - 1 : active - 1);
+    } else if (event.key === "Enter" && active >= 0) {
+      choose(results[active]);
+    } else {
+      return false;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    return true;
   }
 
-  function handleSelect(r: MediaSearchResult, e: MouseEvent) {
-    e.preventDefault();
+  function highlight(index: number) {
+    active = index;
+    document.getElementById(`${id}-${index}`)?.scrollIntoView({ block: "nearest" });
+  }
+
+  function choose(r: MediaSearchResult) {
     onSelect(r);
     close();
   }
@@ -113,35 +160,54 @@
 </script>
 
 {#if open}
-  <div class="dropdown" class:upwards={renderUpwards} bind:this={dropdownEl}>
+  <!-- Pressing inside the list must not take the focus away from the field. -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="dropdown"
+    class:upwards={renderUpwards}
+    bind:this={dropdownEl}
+    onmousedown={(e) => e.preventDefault()}
+  >
     {#if loading}
-      <div class="dropdown-msg">Searching...</div>
+      <div class="dropdown-msg" role="status">Searching...</div>
     {:else if error}
-      <div class="dropdown-msg err">Failed</div>
+      <div class="dropdown-msg err" role="status">Search failed. Check your connection.</div>
     {:else if results.length === 0}
-      <div class="dropdown-msg">No results</div>
-    {:else}
-      {#each results as r}
-        <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div class="search-item" onmousedown={(e) => {
-          onMouseDown?.();
-          handleSelect(r, e);
-        }}>
-          {#if r.coverImage || r.contentImage}
-            <img class="cover" src={r.coverImage || r.contentImage} alt="" />
-          {:else}
-            <div class="cover placeholder"></div>
-          {/if}
-          <div class="info">
-            <div class="title">
-              {r.contentTitleNative || r.contentTitleEnglish || r.contentTitleRomaji || "Unknown"}
-            </div>
-            {#if getSubtitle(r)}
-              <div class="subtitle">{getSubtitle(r)}</div>
+      <div class="dropdown-msg" role="status">No results</div>
+    {/if}
+    <div {id} role="listbox" aria-label="Matches">
+      {#if !loading && !error}
+        {#each results as r, i}
+          <button
+            type="button"
+            class="search-item"
+            class:active={i === active}
+            id={`${id}-${i}`}
+            role="option"
+            aria-selected={i === active}
+            tabindex="-1"
+            onmousemove={() => (active = i)}
+            onclick={() => choose(r)}
+          >
+            {#if r.coverImage || r.contentImage}
+              <img class="cover" src={r.coverImage || r.contentImage} alt="" />
+            {:else}
+              <span class="cover placeholder"></span>
             {/if}
-          </div>
-        </div>
-      {/each}
+            <span class="info">
+              <span class="title">
+                {r.contentTitleNative || r.contentTitleEnglish || r.contentTitleRomaji || "Unknown"}
+              </span>
+              {#if getSubtitle(r)}
+                <span class="subtitle">{getSubtitle(r)}</span>
+              {/if}
+            </span>
+          </button>
+        {/each}
+      {/if}
+    </div>
+    {#if hint}
+      <div class="dropdown-hint">{hint}</div>
     {/if}
   </div>
 {/if}
@@ -176,16 +242,27 @@
   .dropdown-msg.err {
     color: var(--color-error, #f0706a);
   }
+  .dropdown-hint {
+    padding: 5px 6px;
+    border-top: 1px solid var(--color-border, #1c2333);
+    font-size: 10px;
+    color: var(--color-text-muted, #7a8ca5);
+  }
   .search-item {
     display: flex;
     gap: 8px;
+    width: 100%;
     padding: 6px;
+    border: none;
     border-bottom: 1px solid var(--color-border, #1c2333);
+    background: none;
+    font: inherit;
+    text-align: left;
     cursor: pointer;
     transition: background 0.15s;
   }
-  .search-item:hover {
-    background: rgba(255, 255, 255, 0.05);
+  .search-item.active {
+    background: color-mix(in srgb, var(--color-accent) 14%, transparent);
   }
   .cover {
     width: 24px;
@@ -201,6 +278,7 @@
     display: flex;
     flex-direction: column;
     justify-content: center;
+    min-width: 0;
     overflow: hidden;
   }
   .title {

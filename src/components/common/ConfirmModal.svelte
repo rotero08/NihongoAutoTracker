@@ -4,6 +4,9 @@
   Used for destructive actions: delete, clear all, send all.
 -->
 <script lang="ts">
+  import { tick } from "svelte";
+  import { patchConfig } from "@/lib/api/nihongotracker";
+  import type { ConfigPatch } from "@/lib/messaging/protocol";
   import { configStorage } from "@/lib/storage/config";
 
   /** Whether the modal is open */
@@ -18,6 +21,9 @@
   let dontWarn = $state(false);
   /** Promise resolver */
   let resolver: ((val: boolean) => void) | null = null;
+  let box = $state<HTMLDivElement | undefined>(undefined);
+  /** Where the keyboard was, to give it back on close. */
+  let returnFocus: HTMLElement | null = null;
 
   /**
    * Show the confirm modal and return a promise that resolves
@@ -40,11 +46,15 @@
   }
 
   function showModal(t: string, msg: string, key: string | null): Promise<boolean> {
+    resolver?.(false);
     title = t;
     desc = msg;
     warnKey = key;
     dontWarn = false;
+    if (!open) returnFocus = document.activeElement as HTMLElement | null;
     open = true;
+    /* Cancel first: Enter must not destroy anything by accident. */
+    tick().then(() => box?.querySelector<HTMLButtonElement>("button")?.focus());
     return new Promise<boolean>((resolve) => {
       resolver = resolve;
     });
@@ -52,23 +62,55 @@
 
   async function close(result: boolean) {
     open = false;
-    if (result && warnKey && dontWarn) {
-      const cfg = (await configStorage.getValue()) as any;
-      await configStorage.setValue({ ...cfg, [warnKey]: false });
-    }
-    resolver?.(result);
+    const resolve = resolver;
     resolver = null;
+    returnFocus?.focus();
+    returnFocus = null;
+    if (result && warnKey && dontWarn) {
+      try {
+        await patchConfig({ [warnKey]: false } as ConfigPatch);
+      } catch {
+        /* Not saved: the warning just shows again next time. */
+      }
+    }
+    resolve?.(result);
+  }
+
+  function onKeydown(event: KeyboardEvent) {
+    if (!open || !box) return;
+    if (event.key === "Escape") {
+      /* Also keeps the popup from closing. */
+      event.preventDefault();
+      event.stopPropagation();
+      close(false);
+    } else if (event.key === "Tab") {
+      const focusable = [...box.querySelectorAll<HTMLElement>("button, input")];
+      const index = focusable.indexOf(document.activeElement as HTMLElement);
+      const next = event.shiftKey ? index - 1 : index + 1;
+      if (index === -1 || next < 0 || next >= focusable.length) {
+        event.preventDefault();
+        focusable[event.shiftKey ? focusable.length - 1 : 0]?.focus();
+      }
+    }
   }
 </script>
+
+<svelte:window onkeydown={onKeydown} />
 
 {#if open}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="modal-overlay open" onclick={() => close(false)}>
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="modal-box" onclick={(e) => e.stopPropagation()}>
-      <h3>{title}</h3>
-      <p>{desc}</p>
+  <div class="modal-overlay open" onclick={(e) => e.target === e.currentTarget && close(false)}>
+    <div
+      class="modal-box"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="confirm-title"
+      aria-describedby="confirm-desc"
+      bind:this={box}
+    >
+      <h3 id="confirm-title">{title}</h3>
+      <p id="confirm-desc">{desc}</p>
 
       {#if warnKey}
         <label class="warn-toggle">
@@ -78,8 +120,8 @@
       {/if}
 
       <div class="modal-actions">
-        <button class="btn btn-ghost btn-sm" onclick={() => close(false)}>Cancel</button>
-        <button class="btn btn-amber btn-sm" onclick={() => close(true)}>Proceed</button>
+        <button type="button" class="btn btn-ghost btn-sm" onclick={() => close(false)}>Cancel</button>
+        <button type="button" class="btn btn-amber btn-sm" onclick={() => close(true)}>Proceed</button>
       </div>
     </div>
   </div>
@@ -167,5 +209,11 @@
   }
   .btn-amber:hover {
     opacity: 0.7;
+  }
+  .btn-ghost:focus-visible,
+  .btn-amber:focus-visible,
+  .warn-toggle input:focus-visible {
+    outline: 2px solid var(--color-text, #dde4f0);
+    outline-offset: 2px;
   }
 </style>

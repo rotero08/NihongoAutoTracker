@@ -1,6 +1,7 @@
 <!-- ThemePreview.svelte -->
 <script lang="ts">
-    import { parseColorToRgb, rgbToHsl } from "@/lib/ui/themes";
+    import { parseColorToRgb, rgbToHsl, DEFAULT_CUSTOM_COLORS } from "@/lib/ui/themes";
+    import { sanitizeColors } from "@/lib/utils/color";
 
     interface Props {
         themeColors: Record<string, string>;
@@ -8,7 +9,9 @@
         isUnsaved: boolean;
     }
 
-    let { themeColors, themeName, isUnsaved }: Props = $props();
+    let { themeColors: draftColors, themeName, isUnsaved }: Props = $props();
+    // These values go into style attributes, so only real colours get through.
+    const themeColors = $derived(sanitizeColors(draftColors, DEFAULT_CUSTOM_COLORS));
 
     // Calculate dynamic contrast values in real-time to render accurate previews
     const parsedBackground = $derived(

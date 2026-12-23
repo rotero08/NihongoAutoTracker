@@ -1,28 +1,29 @@
-NihongoAutoTracker is an unofficial, highly customizable companion extension for the NihongoTracker platform. It automates and streamlines your Japanese language immersion logging, putting you in complete control of your tracking workflow.
+NihongoAutoTracker is an unofficial, highly customizable companion extension for the NihongoTracker platform. It automates and streamlines your Japanese immersion logging, putting you in complete control of your tracking workflow.
 
 ### ✨ Key Features
 
 #### 📦 Local Queue System
-Logs are saved locally first, allowing you to edit or adjust entries before sending them to the server.
-* **Manual Overrides:** Easily modify titles, character counts, durations, and volume numbers.
-* **Smart Matching:** Automatically search and match Light Novels inside web readers to ensure accurate logging.
-* **End-of-Day Sync:** Choose to automatically send all queued logs right before midnight.
-* **Stats Dashboard:** View a quick summary of your immersion stats directly inside the extension.
-* **Stremio & Trakt Sync:** Integrate Stremio with Trakt to automatically log your watched anime/movies.
+Logs are saved locally first, so you can edit them before they are sent.
+* **Manual Overrides:** Change titles, character counts, durations, dates and volumes, and undo removals.
+* **Safe Sending:** Failed logs stay queued with the reason; automatic sends retry after network problems without creating duplicates.
+* **Smart Matching:** Match light novels, manga and anime.
+* **End-of-Day Sync:** Optionally send all queued logs right before midnight.
+* **Stats Dashboard:** A summary of your immersion stats, with a daily goal.
+* **Stremio & Trakt Sync:** Log watched anime and movies automatically.
 
-#### 🎥 Advanced YouTube Tracking
-* **In-Player Controls:** Injects a sleek tracking badge directly into the YouTube player to monitor active watch time.
-* **Playlist Bulk-Logger:** Select and log entire playlists or individual streams with automatic Japanese content filters.
-* **Quick Log:** Right-click any YouTube video link to log it instantly without opening the extension.
+#### 🎥 YouTube Tracking
+* **In-Player Badge:** Watch time, and why a video is not counted, with always/never per channel.
+* **Playlist Bulk-Logger:** Log entire playlists or selected videos, with Japanese content filters.
+* **Quick Log:** Right-click any YouTube link to log it.
 
-#### 📖 Reading & Context Menu Logging
-* **Reader Integration:** Seamlessly tracks reading sessions in the background from Ttu Reader, Yatsu Reader, and Yomiyasu Reader. Fully compatible with Jiten lookups and ttu/yatsu whispersync.
-* **Floating Timer Overlay:** A draggable overlay tracks reading time on general Japanese websites (e.g., news sites).
-* **Highlight & Log:** Highlight any text on a page, right-click, and log the character count instantly.
+#### 📖 Reading
+* **Readers:** ttsu, Yatsu, YomiYasu, mokuro (web and local HTML), Syosetu, Kakuyomu, Aozora Bunko, Satori Reader and Pixiv novels. Self-hosted readers can be added.
+* **Reader Dashboard:** Time, characters, idle pause, and your NihongoTracker history for linked books. Works with Jiten and ttu/yatsu whispersync.
+* **Timer Overlay:** Tracks reading on other Japanese sites, and stays off non-Japanese ones.
+* **Highlight & Log:** Select text, right-click, and log its character count.
 
-#### 🎨 Highly Customizable
-* Choose from multiple pre-built themes.
-* Configure custom skip/allow lists for tracking.
-* Set customizable volume regex rules to parse titles automatically.
+#### 🎨 Customizable
+* Pre-built and custom themes.
+* Your own always/never site lists, title regex rules, and settings backup.
 
-*Note: This is an independent project and is not officially affiliated with or endorsed by NihongoTracker. All data retrieved from the site is licensed under CC BY-NC-SA 4.0, and this tool is strictly non-commercial.*
+*Firefox 140 or later. This is an independent project and is not officially affiliated with or endorsed by NihongoTracker. All data retrieved from the site is licensed under CC BY-NC-SA 4.0, and this tool is strictly non-commercial.*

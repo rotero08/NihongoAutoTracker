@@ -1,61 +1,73 @@
 /**
  * ── Badge Renderer ───────────────────────────────────────────────────────────
  *
- * Manages player status badges. Contains structural styling rules, hover 
- * and absolute coordinate alignment logic, and classifications constraints.
+ * Builds and repaints the player status badge.
  */
 
 import { DYNAMIC_LOGO_SVG } from '@/lib/ui/themes';
-import { BADGE_ID, BADGE_LOGO_CLASS, BADGE_TIME_CLASS, shouldHideBadge } from '@/lib/ui/video-badge';
+import {
+    BADGE_AUTO_SEND_CLASS,
+    BADGE_ID,
+    BADGE_LOGO_CLASS,
+    BADGE_NOT_TRACKED_CLASS,
+    BADGE_TIME_CLASS,
+    badgeTooltip,
+    isNotTrackedStatus,
+    type BadgeStatus,
+} from '@/lib/ui/video-badge';
 import { setSafeHTML } from '@/lib/utils/dom';
 import { fmtSecs } from '@/lib/utils/time';
+
+export interface BadgeState {
+    hidden: boolean;
+    status: BadgeStatus;
+}
+
+/** "12:03", or "12:03 / 40:10" when earlier sessions of the video are counted too. */
+export function badgeLabel(currentSecs: number, totalSecs: number, showTotal: boolean): string {
+    const current = fmtSecs(currentSecs);
+    return showTotal && totalSecs > currentSecs + 2 ? `${current} / ${fmtSecs(totalSecs)}` : current;
+}
 
 export class BadgeRenderer {
     private lastCounterPaint = 0;
 
     constructor(
         private getTimestampContainer: (vid: HTMLVideoElement) => HTMLElement | null,
-        private isAdPlaying: () => boolean,
-        private getJapaneseClassification: () => { isJapanese: boolean; isMusic: boolean }
+        private describe: () => BadgeState,
+        /** A badge element was just added to the page. */
+        private onCreated: () => void = () => { },
     ) { }
+
+    /** The next repaint re-reads the status instead of only the time. */
+    public invalidate(): void {
+        this.lastCounterPaint = 0;
+    }
 
     public ensureCounter(
         currentSecs: number,
         totalSecs: number,
-        url: string,
-        channelId: string | null,
-        channelName: string,
-        cfg: any,
+        cfg: { showTotalInBadge?: boolean },
         vid: HTMLVideoElement,
-        state: { hasTriggered: boolean; isManualLogging: boolean },
         onBadgeClick: () => void
     ): void {
         let el = document.getElementById(BADGE_ID) as HTMLElement | null;
+        const showTotal = cfg.showTotalInBadge ?? true;
 
         const now = performance.now();
         if (el && now - this.lastCounterPaint < 500) {
             const timeLabel = el.querySelector<HTMLElement>(`.${BADGE_TIME_CLASS}`);
-            if (timeLabel) {
-                const multiSession = totalSecs > currentSecs + 2;
-                const showTotal = cfg.showTotalInBadge ?? true;
-                const currentStr = fmtSecs(currentSecs);
-                timeLabel.textContent = (multiSession && showTotal)
-                    ? `${currentStr} / ${fmtSecs(totalSecs)}`
-                    : currentStr;
-            }
+            if (timeLabel) timeLabel.textContent = badgeLabel(currentSecs, totalSecs, showTotal);
             return;
         }
 
-        const { isJapanese, isMusic } = this.getJapaneseClassification();
-        const shouldHide = shouldHideBadge(cfg, isJapanese, isMusic) || this.isAdPlaying();
-        if (shouldHide) {
+        const { hidden, status } = this.describe();
+        if (hidden) {
             el?.remove();
             return;
         }
 
-        const multiSession = totalSecs > currentSecs + 2;
-        const showTotal = cfg.showTotalInBadge ?? true;
-
+        const created = !el;
         if (!el) {
             const container = this.getTimestampContainer(vid);
             if (!container) return;
@@ -69,17 +81,10 @@ export class BadgeRenderer {
             el.style.height = '100%';
             el.style.padding = '0 6px';
 
-            const isFallback = container.classList.contains('video-player-container') ||
-                container.id === 'movie_player' ||
-                container.classList.contains('plyr__video-wrapper') ||
-                container.classList.contains('jw-media') ||
-                container === vid.parentElement;
-            if (isFallback) el.classList.add('nt-absolute-pill');
-
             // Embedded inline style specifications to dynamically strip dropshadows/filters on icon & badge layers
             setSafeHTML(el, `
         <div class="nt-pill-visual-wrapper" style="display:flex; align-items:center; gap:6px; box-shadow:none !important; filter:none !important; text-shadow:none !important;">
-          <div class="${BADGE_LOGO_CLASS}" style="width:18px; height:18px; flex-shrink:0; display:flex; align-items:center; justify-content:center; box-shadow:none !important; filter:none !important;">
+          <div class="${BADGE_LOGO_CLASS}" style="width:18px; height:18px; flex-shrink:0; display:flex; align-items:center; justify-content:center; box-shadow:none !important;">
             ${DYNAMIC_LOGO_SVG}
           </div>
           <span class="${BADGE_TIME_CLASS}" style="box-shadow:none !important; text-shadow:none !important;">0:00</span>
@@ -88,7 +93,8 @@ export class BadgeRenderer {
 
             el.onclick = (e) => {
                 e.stopPropagation();
-                onBadgeClick();
+                // Page scripts must not open the manual log.
+                if (e.isTrusted) onBadgeClick();
             };
 
             container.appendChild(el);
@@ -96,11 +102,11 @@ export class BadgeRenderer {
 
         this.lastCounterPaint = now;
 
-        const timeLabel = el.querySelector<HTMLElement>(`.${BADGE_TIME_CLASS}`)!;
-        const currentStr = fmtSecs(currentSecs);
-        timeLabel.textContent = (multiSession && showTotal)
-            ? `${currentStr} / ${fmtSecs(totalSecs)}`
-            : currentStr;
-        el.title = 'Log this video manually';
+        const timeLabel = el.querySelector<HTMLElement>(`.${BADGE_TIME_CLASS}`);
+        if (timeLabel) timeLabel.textContent = badgeLabel(currentSecs, totalSecs, showTotal);
+        el.title = badgeTooltip(status);
+        el.classList.toggle(BADGE_NOT_TRACKED_CLASS, isNotTrackedStatus(status));
+        el.classList.toggle(BADGE_AUTO_SEND_CLASS, status === 'auto-send');
+        if (created) this.onCreated();
     }
 }

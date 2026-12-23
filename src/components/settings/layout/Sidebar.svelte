@@ -3,7 +3,7 @@
   Navigation sidebar with tab switching, SVG icons, and debug toggle.
 -->
 <script lang="ts">
-  import { configStorage } from "@/lib/storage/config";
+  import { patchConfig } from "@/lib/api/nihongotracker";
   import { DYNAMIC_LOGO_SVG } from "@/lib/ui/themes";
 
   interface Props {
@@ -20,8 +20,7 @@
 
   async function handleDebugToggle(e: Event) {
     const checked = (e.target as HTMLInputElement).checked;
-    const cfg = (await configStorage.getValue()) as any;
-    await configStorage.setValue({ ...cfg, debugMode: checked });
+    await patchConfig({ debugMode: checked });
     onDebugToggle(checked);
   }
 </script>
@@ -222,6 +221,24 @@
             ></span
           >
           Readers
+        </a>
+
+        <a
+          class="nav-item"
+          class:active={activeTab === "backup"}
+          data-tab="backup"
+          href="#backup"
+          onclick={(e) => {
+            e.preventDefault();
+            onTabChange("backup");
+          }}
+        >
+          <span class="nav-icon"
+            ><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"
+              ><path d="M8 2v8M5 7l3 3 3-3M3 13h10" /></svg
+            ></span
+          >
+          Backup
         </a>
 
         <!-- Debug (only visible when Advanced enabled) -->

@@ -1,8 +1,6 @@
 /**
  * ── YouTube Data Extraction & Unification Utilities ──────────────────────────
  */
-import { resolveVideoChannelMedia } from '@/lib/api/nihongotracker';
-import type { VideoMediaData } from '@/lib/types';
 import { getPlayerSnapshot, getYouTubeVideoId } from '@/lib/utils/youtube-player-response';
 
 /** Placeholder media id used until a real channel id is known. */
@@ -13,8 +11,9 @@ export function pickChannelId(...candidates: Array<string | null | undefined>): 
     return candidates.find((id) => !!id && id !== WEB_VIDEO_ID) || WEB_VIDEO_ID;
 }
 
-type YouTubeVideoData = {
-    video: { videoId?: string; episodeDuration: number; title?: { contentTitleNative?: string; contentTitleEnglish?: string } };
+export type YouTubeVideoData = {
+    /** `episodeDuration` is in minutes, and absent when the page gives none. */
+    video: { videoId?: string; episodeDuration?: number; title?: { contentTitleNative?: string; contentTitleEnglish?: string } };
     channel: {
         contentId?: string;
         title?: { contentTitleNative?: string; contentTitleEnglish?: string };
@@ -32,9 +31,30 @@ const activeHandleFetches = new Map<string, Promise<string | null>>();
  */
 const videoDataRequests = new Map<string, Promise<YouTubeVideoData | null>>();
 
-/** Channel metadata never changes mid-session; resolving it costs several API calls. */
-const CHANNEL_MEDIA_CACHE_LIMIT = 50;
-const channelMediaRequests = new Map<string, Promise<Required<VideoMediaData>>>();
+/** The JSON object a page script assigns to `name`, or null. Strings may hold braces. */
+export function extractAssignedJson(html: string, name: string): any {
+    const match = new RegExp(`${name}\\s*=\\s*\\{`).exec(html);
+    if (!match) return null;
+    const start = match.index + match[0].length - 1;
+    let depth = 0;
+    let inString = false;
+    for (let i = start; i < html.length; i++) {
+        const char = html[i];
+        if (inString) {
+            if (char === '\\') i++;
+            else if (char === '"') inString = false;
+        } else if (char === '"') inString = true;
+        else if (char === '{') depth++;
+        else if (char === '}' && --depth === 0) {
+            try {
+                return JSON.parse(html.slice(start, i + 1));
+            } catch {
+                return null;
+            }
+        }
+    }
+    return null;
+}
 
 /**
  * Fetch video metadata from a YouTube watch page.
@@ -55,11 +75,8 @@ async function downloadYouTubeVideoData(url: string): Promise<YouTubeVideoData |
         const res = await fetch(url);
         if (!res.ok) return null;
 
-        const html = await res.text();
-        const match = html.match(/ytInitialPlayerResponse\s*=\s*(\{.+?\});/);
-        if (!match) return null;
-
-        const data = JSON.parse(match[1]);
+        const data = extractAssignedJson(await res.text(), 'ytInitialPlayerResponse');
+        if (!data) return null;
 
         const videoDetails = data.videoDetails || {};
         const responseVideoId = videoDetails.videoId || '';
@@ -81,7 +98,7 @@ async function downloadYouTubeVideoData(url: string): Promise<YouTubeVideoData |
         return {
             video: {
                 videoId: responseVideoId || requestedVideoId || undefined,
-                episodeDuration: Math.max(1, Math.round(durationSecs / 60)),
+                episodeDuration: durationSecs > 0 ? Math.max(1, Math.round(durationSecs / 60)) : undefined,
                 title: {
                     contentTitleNative: videoTitle || undefined,
                     contentTitleEnglish: videoTitle || undefined,
@@ -160,7 +177,8 @@ export async function getYouTubeChannelId(): Promise<string | null> {
                 try {
                     const res = await fetch(`https://www.youtube.com/@${handle}`, { redirect: 'follow' });
                     const text = await res.text();
-                    const cidMatch = text.match(/"channelId":"([^"]+)"/);
+                    // `externalId` is the page's own channel; other ids on it are recommendations.
+                    const cidMatch = text.match(/"externalId":"(UC[\w-]+)"/) ?? text.match(/"channelId":"(UC[\w-]+)"/);
                     if (cidMatch) {
                         const channelId = cidMatch[1];
                         const freshCache = ((await browser.storage.local.get('handleCache')).handleCache || {}) as Record<string, string>;
@@ -231,46 +249,4 @@ export async function getChannelNameFallback(): Promise<string> {
 export function clearExtractionCaches() {
     activeHandleFetches.clear();
     videoDataRequests.clear();
-}
-
-/**
- * Resolves full channel media records.
- */
-export function getChannelMediaData(channelId: string | null, channelTitle: string): Promise<Required<VideoMediaData>> {
-    const realChannelId = channelId && channelId !== WEB_VIDEO_ID ? channelId : undefined;
-    const cacheKey = `${realChannelId ?? ''}|${channelTitle ?? ''}`;
-
-    const cached = channelMediaRequests.get(cacheKey);
-    if (cached) return cached;
-
-    const request = (async () => {
-        try {
-            const media = await resolveVideoChannelMedia({
-                channelId: realChannelId,
-                channelTitle: channelTitle ?? undefined,
-            });
-            return {
-                channelId: pickChannelId(media.channelId, channelId),
-                channelTitle: media.channelTitle || channelTitle,
-                channelImage: media.channelImage || '',
-                channelDescription: media.channelDescription || '',
-            };
-        } catch {
-            /* Lookup failed: keep what the page told us, and let the next video retry. */
-            channelMediaRequests.delete(cacheKey);
-            return {
-                channelId: pickChannelId(channelId),
-                channelTitle,
-                channelImage: '',
-                channelDescription: '',
-            };
-        }
-    })();
-
-    if (channelMediaRequests.size >= CHANNEL_MEDIA_CACHE_LIMIT) {
-        const oldest = channelMediaRequests.keys().next().value;
-        if (oldest !== undefined) channelMediaRequests.delete(oldest);
-    }
-    channelMediaRequests.set(cacheKey, request);
-    return request;
 }

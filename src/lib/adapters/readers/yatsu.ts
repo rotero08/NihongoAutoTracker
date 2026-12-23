@@ -1,120 +1,99 @@
-import type { ReaderAdapter, TrackerConfig } from '@/lib/types';
-import { extractAdvancedCharCount } from '@/lib/utils/reader-char-extractor';
+import type { TtuReader } from './types';
 
-export const yatsuAdapter: ReaderAdapter = {
+/** Space the button like the reader's own footer buttons while Whispersync is on. */
+function alignWithFooterButtons(host: HTMLElement): void {
+  const footer = document.getElementById('ttu-page-footer');
+  if (!footer) return;
+
+  const buttons = Array.from(footer.querySelectorAll('button')).filter((btn) => !host.contains(btn) && btn.offsetWidth > 0);
+  if (buttons.length === 0) {
+    host.style.setProperty('margin-left', '12px', 'important');
+    return;
+  }
+  buttons.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+
+  let gap = 1;
+  if (buttons.length >= 2) {
+    const measured = buttons[1].getBoundingClientRect().left - buttons[0].getBoundingClientRect().right;
+    if (measured > 0) gap = measured;
+  } else {
+    const style = window.getComputedStyle(footer);
+    const value = parseFloat(style.gap || style.columnGap);
+    if (!isNaN(value) && value > 0) gap = value;
+  }
+
+  const last = buttons[buttons.length - 1].getBoundingClientRect();
+  const current = parseFloat(window.getComputedStyle(host).marginLeft) || 0;
+  const margin = gap - (host.getBoundingClientRect().left - last.right) + current;
+  host.style.setProperty('margin-left', `${margin >= -200 && margin < 100 ? margin : gap}px`, 'important');
+}
+
+export const yatsuAdapter: TtuReader = {
+  id: 'yatsu',
   name: 'Yatsu Reader',
   hostname: 'app.yatsu.moe',
 
-  isEnabled(config: TrackerConfig): boolean {
+  isEnabled(config) {
     return config.yatsuEnabled !== false;
   },
 
-  getThemeOverride(config: TrackerConfig): string | undefined {
-    return config.yatsuThemeOverride;
+  isReadingViewActive(doc) {
+    return !!doc.querySelector('.book-content-container, .book-content, [data-ref="container"], .writing-container, #writing-container');
   },
 
-  onUpdateStyles(wrapper: HTMLElement): void {
-    const readerArea = document.querySelector('#reader-container, .reader-wrapper, #ttu-page-footer');
-    const isWhispersyncActive = !!(
-      readerArea && (
-        readerArea.querySelector('[class*="whispersync"], [id*="whispersync"]') ||
-        Array.from(readerArea.querySelectorAll('button, div, span')).some(el =>
-          el.textContent?.toLowerCase().includes('whispersync')
-        )
-      )
+  getTitle(rawTitle) {
+    return rawTitle.replace(/\s*\|\s*Yatsu Reader\s*/i, '').trim() || rawTitle;
+  },
+
+  isPlaceholderTitle(title) {
+    return !title || title === 'Yatsu Reader';
+  },
+
+  onUpdateStyles(host) {
+    const footer = document.getElementById('ttu-page-footer');
+    const whispersync = !!footer && (
+      !!footer.querySelector('[class*="whispersync"], [id*="whispersync"]') ||
+      Array.from(footer.querySelectorAll('button, div, span')).some((el) => el.textContent?.toLowerCase().includes('whispersync'))
     );
-    if (isWhispersyncActive) {
-      wrapper.style.setProperty('gap', '12px', 'important');
-
-      const alignChronoIcon = () => {
-        const footer = document.getElementById('ttu-page-footer');
-        if (!footer) return;
-
-        const buttons = Array.from(footer.querySelectorAll('button'))
-          .filter(btn => btn.id !== 'nt-ttu-chrono-btn' && btn.offsetWidth > 0);
-
-        if (buttons.length === 0) {
-          wrapper.style.setProperty('margin-left', '12px', 'important');
-          return;
-        }
-
-        buttons.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
-
-        let d = 1;
-
-        if (buttons.length >= 2) {
-          const r0 = buttons[0].getBoundingClientRect();
-          const r1 = buttons[1].getBoundingClientRect();
-          const measuredGap = r1.left - r0.right;
-          if (measuredGap > 0) {
-            d = measuredGap;
-          }
-        } else {
-          const footerStyle = window.getComputedStyle(footer);
-          const gapVal = parseFloat(footerStyle.gap || footerStyle.columnGap);
-          if (!isNaN(gapVal) && gapVal > 0) {
-            d = gapVal;
-          }
-        }
-
-        const BL = buttons[buttons.length - 1];
-        const rectBL = BL.getBoundingClientRect();
-
-        const chronoBtn = wrapper.querySelector('#nt-ttu-chrono-btn') || wrapper;
-        const rectC = chronoBtn.getBoundingClientRect();
-
-        const currentMargin = parseFloat(window.getComputedStyle(wrapper).marginLeft) || 0;
-        const newMargin = d - (rectC.left - rectBL.right) + currentMargin;
-
-        if (newMargin >= -200 && newMargin < 100) {
-          wrapper.style.setProperty('margin-left', `${newMargin}px`, 'important');
-        } else {
-          wrapper.style.setProperty('margin-left', `${d}px`, 'important');
-        }
-      };
-
-      alignChronoIcon();
-      requestAnimationFrame(alignChronoIcon);
-      setTimeout(alignChronoIcon, 100);
-      setTimeout(alignChronoIcon, 500);
-    } else {
-      wrapper.style.removeProperty('margin-left');
-      wrapper.style.removeProperty('gap');
+    if (!whispersync) {
+      host.style.removeProperty('margin-left');
+      host.style.removeProperty('gap');
+      return;
     }
+    host.style.setProperty('gap', '12px', 'important');
+    const align = () => alignWithFooterButtons(host);
+    align();
+    requestAnimationFrame(align);
+    setTimeout(align, 100);
+    setTimeout(align, 500);
   },
-
-  findInsertPoint() {
-    const container = document.querySelector('#reader-container, .reader-wrapper, main');
-    if (container) return { el: container, pos: 'beforeend' };
-    return document.body ? { el: document.body, pos: 'beforeend' } : null;
-  },
-
-  extractCharCount(): number | null {
-    const advancedCount = extractAdvancedCharCount('#reader-container, .book-content, [data-ref="container"]');
-    if (advancedCount !== null) return advancedCount.current;
-
-    const statsElements = document.querySelectorAll('.stats span, .reader-stats span, [data-chars]');
-    for (const element of statsElements) {
-      const text = (element as HTMLElement).innerText || '';
-      const match = text.match(/([\d,]+)\s*\/\s*([\d,]+)/);
-      if (match) {
-        const current = parseInt(match[1].replace(/,/g, ''), 10);
-        if (!isNaN(current) && current > 0) return current;
-      }
-    }
-    return null;
-  },
-
-  getTitle(rawTitle?: string): string {
-    const raw = rawTitle || document.title;
-    return raw.replace(/\s*\|\s*Yatsu Reader\s*/i, '').trim() || raw;
-  },
-
-  isReadingViewActive(doc: Document): boolean {
-    return !!doc.querySelector('#reader-container, .reader-wrapper, [data-ref="container"], .book-content, .book-content-container, .writing-container, #writing-container');
-  },
-
-  onTick(_ttuState: any, _stateRefs: any): void {
-    // Left empty for future platform-specific updates
-  }
 };
+
+const visible = (el: Element) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+
+/** Whether a drawer, dialog or settings panel covers the book (the timer waits meanwhile). */
+export function isYatsuDrawerOpen(doc: Document): boolean {
+  const dismiss = doc.querySelector('.app-overlay-dismiss');
+  if (dismiss && visible(dismiss)) return true;
+
+  const view = doc.defaultView!;
+  for (const node of doc.querySelectorAll('aside, dialog, [role="dialog"], [role="menu"]')) {
+    const el = node as HTMLElement;
+    const names = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''}`.toLowerCase();
+    // Our own UI, and dictionary and translation popups, are not reader panels.
+    if (/nt-|jiten|yomichan|yomitan|anki|jpdb|lookup|popup/.test(names) || el.closest('#nt-ttu-chrono-wrapper, #nt-overlay')) continue;
+
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    const style = view.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
+    const zIndex = parseInt(style.zIndex, 10);
+    if (isNaN(zIndex) || zIndex < 30) continue;
+
+    const backdrop = rect.width >= view.innerWidth * 0.9 && rect.height >= view.innerHeight * 0.9;
+    const sidePanel = rect.height >= view.innerHeight * 0.7 && rect.width >= 150 && rect.width <= 600;
+    const modal = rect.height >= 120 && rect.width >= 200 && rect.top > 80 && rect.bottom < view.innerHeight - 80;
+    if (backdrop || sidePanel || modal) return true;
+  }
+  return false;
+}

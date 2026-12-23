@@ -44,7 +44,6 @@ const MAX_CACHE_AGE_MS = 8000;
 const REFRESH_INTERVAL_MS = 1000;
 
 let _db: IDBDatabase | null = null;
-let _dbName: string | null = null;
 let _cache: TtuDbProgress | null = null;
 let _refreshTimer: any = null;
 let _refreshInFlight = false;
@@ -121,12 +120,11 @@ async function resolveDb(): Promise<IDBDatabase | null> {
         }
         if (hasProgressShape(db)) {
             _db = db;
-            _dbName = name;
             // If ttu deletes/recreates the db, drop our handle so we re-resolve.
-            db.onclose = () => { if (_db === db) { _db = null; _dbName = null; } };
+            db.onclose = () => { if (_db === db) { _db = null; } };
             db.onversionchange = () => {
                 try { db!.close(); } catch { /* noop */ }
-                if (_db === db) { _db = null; _dbName = null; }
+                if (_db === db) { _db = null; }
             };
             dlog('resolved db', name, Array.from(db.objectStoreNames));
             return db;
@@ -283,7 +281,7 @@ export function disposeTtuProgressDb(): void {
     if (_refreshTimer) { clearInterval(_refreshTimer); _refreshTimer = null; }
     for (const off of _listeners) { try { off(); } catch { /* noop */ } }
     _listeners = [];
-    if (_db) { try { _db.close(); } catch { /* noop */ } _db = null; _dbName = null; }
+    if (_db) { try { _db.close(); } catch { /* noop */ } _db = null; }
     _cache = null;
     _started = false;
     _getTitle = null;

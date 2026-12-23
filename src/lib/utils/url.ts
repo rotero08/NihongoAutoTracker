@@ -5,6 +5,8 @@
  * Ensures consistent URL comparison by stripping unnecessary parameters.
  */
 
+import { hostMatches } from './hosts';
+
 /**
  * Normalize a URL for consistent comparison.
  *
@@ -20,7 +22,7 @@
 export function cleanUrl(url: string): string {
   try {
     const u = new URL(url);
-    if (u.hostname.includes('youtube.com') || u.hostname.includes('youtu.be')) {
+    if (hostMatches(u.hostname, 'youtube.com') || hostMatches(u.hostname, 'youtu.be')) {
       const v = u.searchParams.get('v');
       if (v) {
         return `https://www.youtube.com/watch?v=${v}`;

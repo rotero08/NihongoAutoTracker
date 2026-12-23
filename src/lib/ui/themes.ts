@@ -3,8 +3,10 @@
  */
 
 import { CUSTOM_COLORS_CACHE_KEY, FONT_CACHE_KEY, THEME_CACHE_KEY } from '@/lib/constants';
-import type { UITheme } from '@/lib/types';
+import type { TrackerConfig, UITheme } from '@/lib/types';
 import { getActiveReaderAdapter } from '@/lib/adapters/readers';
+import { isSafeCssColor, sanitizeColors } from '@/lib/utils/color';
+import type { ReaderId } from '@/lib/reading/types';
 
 export const DYNAMIC_LOGO_SVG = `
 <svg version="1.1" xmlns="http://www.w3.org/2000/svg" style="display: block; width: 100%; height: 100%;" viewBox="0 0 1996 2000" preserveAspectRatio="xMidYMid meet">
@@ -305,6 +307,8 @@ export function applyThemeToDocument(
     configOptions?: { useStaticInPageLogo?: boolean }
 ) {
     const theme = getTheme(themeName);
+    // Stored themes may predate the import check, and colours end up in style sheets.
+    customColors = customColors ? sanitizeColors(customColors) : undefined;
     const root = document.documentElement;
     const wrapper = document.getElementById('nt-ttu-chrono-wrapper');
 
@@ -414,8 +418,9 @@ export function applyThemeToDocument(
     });
 }
 
-export function applyCustomThemeToDoc(customColors: any) {
-    if (!customColors) return;
+export function applyCustomThemeToDoc(colors: any) {
+    if (!colors) return;
+    const customColors = sanitizeColors(colors);
     const root = document.documentElement;
     const wrapper = document.getElementById('nt-ttu-chrono-wrapper');
 
@@ -576,7 +581,7 @@ export function resolveThemeColors(
 
   if (isCustom) {
     const custom = customThemes.find((t) => t.id === themeName || t.id === themeName.replace('custom_', '').replace('custom-', ''));
-    if (custom) return { ...custom.colors };
+    if (custom) return sanitizeColors(custom.colors, DEFAULT_CUSTOM_COLORS);
   }
 
   const preset = THEMES[themeName] || THEMES[fallbackPreset];
@@ -596,4 +601,79 @@ export function resolveThemeColors(
   }
 
   return { ...DEFAULT_CUSTOM_COLORS };
+}
+
+/* ── Reader theme overrides ───────────────────────────────────────────────── */
+
+/** Config as the theme settings store it: `selectedThemeId` predates `TrackerConfig`. */
+export type ThemeConfig = TrackerConfig & { selectedThemeId?: string };
+
+/** Readers with their own theme settings, by the prefix of their config keys. */
+export const READER_THEME_KEYS = ['ttu', 'yatsu', 'yomiyasu'] as const;
+export type ReaderThemeKey = (typeof READER_THEME_KEYS)[number];
+
+export function themeKeyForReader(readerId: ReaderId | undefined): ReaderThemeKey | undefined {
+  if (readerId === 'ttsu') return 'ttu';
+  return readerId === 'yatsu' || readerId === 'yomiyasu' ? readerId : undefined;
+}
+
+/**
+ * Config patch deleting a custom theme (`null` removes a key): what used it goes
+ * back to the default theme, a reader override back to the global theme.
+ */
+export function withoutCustomTheme(cfg: ThemeConfig, themeId: string): Record<string, unknown> {
+  const patch: Record<string, unknown> = {
+    customThemes: (cfg.customThemes ?? []).filter((t) => t.id !== themeId),
+  };
+  if (cfg.selectedThemeId === themeId || cfg.theme === themeId) {
+    Object.assign(patch, { theme: 'dark-amber', selectedThemeId: null, customColors: null });
+  }
+  for (const key of READER_THEME_KEYS) {
+    if (cfg[`${key}ThemeOverride`] === themeId || cfg[`${key}ThemeOverrideId`] === themeId) {
+      patch[`${key}ThemeOverride`] = 'global';
+      patch[`${key}ThemeOverrideId`] = null;
+      patch[`${key}CustomColors`] = null;
+    }
+  }
+  return patch;
+}
+
+/* ── Theme share codes ────────────────────────────────────────────────────── */
+
+export const THEME_NAME_MAX = 32;
+
+export interface ImportedTheme {
+  name: string;
+  colors: Record<string, string>;
+  /** Values that were not colours and got the default instead. */
+  rejected: number;
+}
+
+/**
+ * Read a theme share code (base64 JSON `{ n, c }`). Codes come from other people,
+ * so only plain CSS colours are taken over. Throws when it is not a theme code.
+ */
+export function parseThemeCode(code: string): ImportedTheme {
+  const decoded = JSON.parse(decodeURIComponent(escape(atob(code.trim()))));
+  const source = decoded?.c;
+  if (!source || typeof source !== 'object') throw new Error('Not a theme code');
+
+  const safe = sanitizeColors(source);
+  const fallback = DEFAULT_CUSTOM_COLORS;
+  const colors = {
+    background: safe.background || fallback.background,
+    surface: safe.surface || fallback.surface,
+    surfaceAlt: safe.surfaceAlt || safe.surface || fallback.surfaceAlt,
+    border: safe.border || fallback.border,
+    borderHover: safe.borderHover || safe.border || fallback.borderHover,
+    text: safe.text || fallback.text,
+    textMuted: safe.textMuted || fallback.textMuted,
+    accent: safe.accent || fallback.accent,
+    accentHover: safe.accentHover || safe.accent || fallback.accentHover,
+    success: safe.success || fallback.success,
+  };
+  const rejected = Object.keys(colors).filter((key) => source[key] && !isSafeCssColor(source[key])).length;
+
+  const name = typeof decoded.n === 'string' || typeof decoded.n === 'number' ? String(decoded.n) : '';
+  return { name: name.slice(0, THEME_NAME_MAX), colors, rejected };
 }

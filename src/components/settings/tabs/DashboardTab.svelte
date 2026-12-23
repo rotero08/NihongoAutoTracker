@@ -3,18 +3,22 @@
   import { storage } from "wxt/utils/storage";
   import { configStorage } from "@/lib/storage/config";
   import { LAST_LOG_SUBMITTED_AT_KEY } from "@/lib/constants";
-  import { 
-    compileBaseLogs, 
-    generateHeatmapCells, 
-    getRecent7DaysData, 
+  import {
+    compileBaseLogs,
+    generateHeatmapCells,
+    getRecent7DaysData,
     getMonthlyOverviewData,
     formatMinutesToHoursStr,
     formatHoursToHMM,
     computeLevelFromXp,
     computeRecentReadingSpeed,
-    formatMinutesToHuman
+    formatMinutesToHuman,
+    dayKeyOf,
+    statsNow,
+    recentMinutes,
+    goalProgress
   } from "@/lib/utils/stats-parser";
-  import { fetchAndCacheUserStats, resolveUsername } from "@/lib/api/nihongotracker";
+  import { patchConfig, refreshUserStats, resolveUsername } from "@/lib/api/nihongotracker";
 
   interface Props {
     onStatus: (msg: string, err?: boolean) => void;
@@ -24,57 +28,29 @@
 
   const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-  function generatePlaceholderCells(year: number) {
-    const jan1 = new Date(year, 0, 1);
-    const startDay = jan1.getDay();
-    const startDate = new Date(jan1);
-    startDate.setDate(jan1.getDate() - startDay);
-
-    const cells = [];
-    for (let i = 0; i < 371; i++) {
-      const currentDate = new Date(startDate);
-      currentDate.setDate(startDate.getDate() + i);
-      const mName = MONTH_NAMES[currentDate.getMonth()];
-      const day = currentDate.getDate();
-      
-      const yearKey = currentDate.getFullYear();
-      const monthKey = String(currentDate.getMonth() + 1).padStart(2, '0');
-      const dayKey = String(day).padStart(2, '0');
-      const dayKeyStr = `${yearKey}-${monthKey}-${dayKey}`;
-
-      cells.push({
-        month: currentDate.getMonth(),
-        dayKey: dayKeyStr,
-        level: 0,
-        logCount: 0,
-        totalTime: 0,
-        tooltip: `${mName} ${String(day).padStart(2, '0')}, ${currentDate.getFullYear()}: 0 logs (0 mins)`,
-        inYear: currentDate.getFullYear() === year
-      });
-    }
-    return cells;
-  }
-
   // ── Reactive States ──
   let statsData = $state<any>(null);
   let config = $state<any>({});
+  let loaded = $state(false);
   let heatmapContainer = $state<HTMLElement | null>(null);
   let isScrollable = $state(false);
 
-  let heatmapYear = $state(2026);
-  let overviewYear = $state(2026);
+  let heatmapYear = $state(new Date().getFullYear());
+  let overviewYear = $state(new Date().getFullYear());
   let monthsExpanded = $state(false);
   let isDragging = $state(false);
 
   // ── Stats freshness tracking ──
-  let lastUpdatedAt = $state<number | null>(null);
+  let lastFetchedAt = $state<number | null>(null);
+  let refreshError = $state("");
   let isRefreshing = $state(false);
+  /* Ticks every 30 seconds: keeps the "updated" label and today's date current. */
+  let clock = $state(Date.now());
 
   /** Human-readable relative time string, e.g. "2 mins ago" */
-  function formatRelativeTime(ts: number | null): string {
+  function formatRelativeTime(ts: number | null, now: number): string {
     if (!ts) return 'never';
-    const diffMs = Date.now() - ts;
-    const diffSec = Math.floor(diffMs / 1000);
+    const diffSec = Math.floor((now - ts) / 1000);
     if (diffSec < 60) return 'just now';
     const diffMin = Math.floor(diffSec / 60);
     if (diffMin < 60) return `${diffMin} min${diffMin === 1 ? '' : 's'} ago`;
@@ -83,28 +59,30 @@
     return new Date(ts).toLocaleDateString();
   }
 
-  // Re-compute relative time label every 30 seconds so it stays current
-  let lastUpdatedLabel = $state('never');
-  let relativeTimerInterval: ReturnType<typeof setInterval> | null = null;
+  let lastUpdatedLabel = $derived(formatRelativeTime(lastFetchedAt, clock));
 
   // ── Highly Optimized Decoupled Reactivity Derivations ──
-  // Base single-pass calculation runs ONLY when statsData updates
-  let baseLogs = $derived(compileBaseLogs(statsData, overviewYear));
+  let todayKey = $derived(dayKeyOf(statsNow(statsData, new Date(clock))));
+
+  // Base single-pass calculation runs ONLY when statsData or the day changes
+  let baseLogs = $derived.by(() => {
+    todayKey;
+    return compileBaseLogs(statsData, overviewYear);
+  });
 
   // Granular derivations isolate components; updates to one don't trigger recalculations of the other
-  let yearHeatmapCells = $derived(generateHeatmapCells(heatmapYear, baseLogs.logsByDayKey));
-  let finalHeatmapCells = $derived(
-    yearHeatmapCells.length > 0 ? yearHeatmapCells : generatePlaceholderCells(heatmapYear)
-  );
+  let heatmapCells = $derived(generateHeatmapCells(heatmapYear, baseLogs.logsByDayKey));
 
-  let recent7DaysResult = $derived(getRecent7DaysData(baseLogs.logsByDayKey));
+  let recent7DaysResult = $derived(getRecent7DaysData(baseLogs.logsByDayKey, statsNow(statsData)));
   let recent7Days = $derived(recent7DaysResult.days);
   let ceilingHours = $derived(recent7DaysResult.ceilingHours);
   let finalMonthlyOverview = $derived(getMonthlyOverviewData(overviewYear, baseLogs.logsByMonthKey));
 
-  let todayKey = $derived.by(() => {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  // Pace from what was actually logged over the last 7 and 30 days.
+  let pace = $derived.by(() => {
+    const now = statsNow(statsData);
+    const week = recentMinutes(baseLogs.logsByDayKey, 7, now);
+    return { daily: Math.round(week / 7), week, month: recentMinutes(baseLogs.logsByDayKey, 30, now) };
   });
 
   function formatHourTick(h: number) {
@@ -164,17 +142,26 @@
   });
 
   // Goal metrics computations
-  let dailyGoalMinutes = $derived(config?.dailyGoalMinutes ?? 60); 
-  let todayTotalMinutes = $derived(parsed.todayHours * 60);
-  let goalProgressPercent = $derived(
-    dailyGoalMinutes > 0 ? Math.min(100, Math.round((todayTotalMinutes / dailyGoalMinutes) * 100)) : 0
-  );
-  let hasDailyGoal = $derived(config?.dailyGoalMinutes !== undefined && config?.dailyGoalMinutes !== null && config?.dailyGoalMinutes > 0);
+  let dailyGoalMinutes = $derived(Math.max(0, Number(config?.dailyGoalMinutes) || 0));
+  let goal = $derived(goalProgress(baseLogs.todayMins, dailyGoalMinutes));
+
+  async function saveDailyGoal(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const minutes = Math.min(1440, Math.max(0, Math.round(Number(input.value) || 0)));
+    input.value = String(minutes);
+    try {
+      await patchConfig({ dailyGoalMinutes: minutes });
+      config = { ...config, dailyGoalMinutes: minutes };
+      onStatus(minutes ? "✓ Daily goal saved" : "✓ Daily goal turned off");
+    } catch (error: any) {
+      onStatus(error.message, true);
+    }
+  }
 
   // Chronologically sorted month columns bypasses redundant .sort()
   let monthLabelOffsets = $derived.by(() => {
     const offsets: { name: string; col: number }[] = [];
-    const cells = finalHeatmapCells;
+    const cells = heatmapCells;
     const seenMonths = new Set<number>();
 
     for (let i = 0; i < cells.length; i++) {
@@ -203,43 +190,65 @@
     }
   }
 
-  async function loadData() {
-    statsData = await storage.getItem('local:userStats');
-    config = await configStorage.getValue();
-    
-    const currentYear = new Date().getFullYear();
-    heatmapYear = currentYear;
-    overviewYear = currentYear;
-
-    try {
-      const username = await resolveUsername();
-      if (username) {
-        config = { ...config, username };
-        statsData = await fetchAndCacheUserStats(username);
-        lastUpdatedAt = Date.now();
-        lastUpdatedLabel = formatRelativeTime(lastUpdatedAt);
-      }
-    } catch {
-      /* Offline or API down: the dashboard keeps whatever stats it already shows. */
+  /** Bring today into view when the heatmap is wider than the window. */
+  function showToday() {
+    const container = heatmapContainer;
+    if (!container) return;
+    const cell = container.querySelector<HTMLElement>(".cell.is-today");
+    if (!cell) {
+      container.scrollLeft = 0;
+      return;
     }
+    container.scrollLeft += cell.getBoundingClientRect().left - container.getBoundingClientRect().left - container.clientWidth * 0.75;
   }
 
-  /** Force a fresh fetch from the server, bypassing the 5-min cache. */
-  async function forceRefresh() {
-    if (isRefreshing) return;
+  $effect(() => {
+    const container = heatmapContainer;
+    if (!container) return;
+    const resizeObserver = new ResizeObserver(checkScrollability);
+    resizeObserver.observe(container);
+    checkScrollability();
+    return () => resizeObserver.disconnect();
+  });
+
+  // On first show and after switching years.
+  $effect(() => {
+    heatmapYear;
+    if (heatmapContainer) requestAnimationFrame(showToday);
+  });
+
+  /** Fetch the stats; `force` skips the 5-minute cache. */
+  async function refresh(force: boolean) {
+    if (isRefreshing || !config?.apiKey) return;
     isRefreshing = true;
     try {
       const username = await resolveUsername();
-      if (!username) return;
+      if (!username) {
+        refreshError = "Could not check your API key with NihongoTracker.";
+        return;
+      }
       config = { ...config, username };
-      statsData = await fetchAndCacheUserStats(username, true);
-      lastUpdatedAt = Date.now();
-      lastUpdatedLabel = formatRelativeTime(lastUpdatedAt);
-    } catch {
-      /* Refresh failed: the previous stats and their "last updated" label stay as they are. */
+      const result = await refreshUserStats(username, force);
+      if (result.stats) statsData = result.stats;
+      refreshError = result.error ?? "";
+    } catch (error: any) {
+      refreshError = error.message;
     } finally {
       isRefreshing = false;
     }
+  }
+
+  async function forceRefresh() {
+    await refresh(true);
+    if (refreshError) onStatus(`Refresh failed: ${refreshError}`, true);
+  }
+
+  async function loadData() {
+    config = await configStorage.getValue();
+    statsData = await storage.getItem('local:userStats');
+    lastFetchedAt = await storage.getItem<number>('local:userStatsLastFetched');
+    loaded = true;
+    await refresh(false);
   }
 
   onMount(() => {
@@ -249,29 +258,28 @@
     const unwatch = storage.watch<any>('local:userStats', (newVal) => {
       statsData = newVal;
     });
+    const unwatchFetched = storage.watch<number>('local:userStatsLastFetched', (newVal) => {
+      lastFetchedAt = newVal;
+      clock = Date.now();
+    });
+    const unwatchConfig = configStorage.watch((newVal) => {
+      config = newVal ?? {};
+    });
 
     // Watch for the "stats are stale" signal emitted after every successful log submission.
     // When triggered, bypass the cache and force a fresh fetch from the server.
     const unwatchInvalidation = storage.watch<number>(LAST_LOG_SUBMITTED_AT_KEY, (_newVal) => {
-      forceRefresh();
+      refresh(true);
     });
 
-    // Keep the relative-time label current without re-running heavy derivations
-    relativeTimerInterval = setInterval(() => {
-      lastUpdatedLabel = formatRelativeTime(lastUpdatedAt);
-    }, 30_000);
-
-    checkScrollability();
-    const resizeObserver = new ResizeObserver(checkScrollability);
-    if (heatmapContainer) {
-      resizeObserver.observe(heatmapContainer);
-    }
+    const clockTimer = setInterval(() => (clock = Date.now()), 30_000);
 
     return () => {
       unwatch();
+      unwatchFetched();
+      unwatchConfig();
       unwatchInvalidation();
-      if (relativeTimerInterval) clearInterval(relativeTimerInterval);
-      resizeObserver.disconnect();
+      clearInterval(clockTimer);
     };
   });
 
@@ -353,6 +361,7 @@
         <span class="font-mono" style="font-size: 10px; color: var(--color-text-muted);">@{config.username}</span>
       {/if}
     </div>
+    {#if !loaded || config?.apiKey}
     <div class="header-controls">
       <!-- Last-updated timestamp + manual refresh button -->
       <div class="refresh-status-group">
@@ -376,14 +385,29 @@
           <span>{isRefreshing ? 'Refreshing…' : 'Refresh'}</span>
         </button>
       </div>
-      <a href="https://nihongotracker.app/user/{encodeURIComponent(config?.username || '')}/stats" target="_blank" rel="noopener noreferrer" class="btn-profile font-mono">
+      {#if config?.username}
+      <a href="https://nihongotracker.app/user/{encodeURIComponent(config.username)}/stats" target="_blank" rel="noopener noreferrer" class="btn-profile font-mono">
         <span>View Web Profile</span>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="profile-link-icon">
           <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14L21 3"/>
         </svg>
       </a>
+      {/if}
     </div>
+    {/if}
   </div>
+
+  {#if loaded && !config?.apiKey}
+    <div class="empty-state">
+      <strong>No API key yet</strong>
+      <span>Add your NihongoTracker API key in the API Key tab to see your stats here.</span>
+    </div>
+  {:else}
+  {#if refreshError}
+    <div class="refresh-error font-mono" role="alert">
+      Refresh failed: {refreshError}{statsData ? " Showing the stats fetched earlier." : ""}
+    </div>
+  {/if}
 
   <!-- Hero Row Split Grid Layout -->
   <div class="dashboard-hero-row">
@@ -391,19 +415,19 @@
     <div class="hero-profile-sidebar">
       <div class="profile-card">
         <!-- Goal Progress Widget -->
-        {#if hasDailyGoal}
+        {#if goal}
           <div class="goal-widget-row">
             <div class="svg-ring-container">
               <svg viewBox="0 0 36 36">
                 <path class="circle-chart-bg" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" />
-                <path class="circle-chart-fill" stroke-dasharray="{goalProgressPercent}, 100" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" />
+                <path class="circle-chart-fill" stroke-dasharray="{goal.percent}, 100" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" />
               </svg>
-              <div class="circle-percentage-text font-mono">{goalProgressPercent}%</div>
+              <div class="circle-percentage-text font-mono">{goal.percent}%</div>
             </div>
             <div class="goal-text-meta">
-              <span class="goal-title">Daily Progress</span>
+              <span class="goal-title">{goal.done ? "Daily Goal Reached" : "Daily Progress"}</span>
               <span class="goal-hrs font-mono">{parsed.todayHoursStr} <span class="val-unit">hrs</span></span>
-              <span class="goal-sub">Goal Target: {formatMinutesToHoursStr(dailyGoalMinutes)} hr</span>
+              <span class="goal-sub">Goal Target: {formatMinutesToHoursStr(goal.goal)} hr</span>
             </div>
           </div>
         {:else}
@@ -416,11 +440,16 @@
             </div>
             <div class="goal-text-meta">
               <span class="goal-title">Daily Target</span>
-              <span class="goal-hrs font-mono" style="font-size: 11px; color: var(--color-text-muted);">No daily goal defined</span>
-              <span class="goal-sub font-mono" style="font-size: 8.5px;">Configure in Goals settings</span>
+              <span class="goal-hrs font-mono" style="font-size: 11px; color: var(--color-text-muted);">No daily goal</span>
+              <span class="goal-sub font-mono" style="font-size: 8.5px;">Set the minutes below</span>
             </div>
           </div>
         {/if}
+        <label class="goal-setting font-mono">
+          Daily goal
+          <input type="number" min="0" max="1440" step="5" value={dailyGoalMinutes} onchange={saveDailyGoal} title="0 turns the goal off" />
+          min (0 = off)
+        </label>
 
         <!-- Level Progress Gauge -->
         <div class="level-gauge-block">
@@ -472,8 +501,11 @@
           <span class="speed-title">Average Reading Pace</span>
         </div>
         <span class="speed-value font-mono">
-          {parsed.readingSpeed.toLocaleString()} <span class="speed-unit">chars/hr</span>
+          {parsed.readingSpeed ? parsed.readingSpeed.toLocaleString() : "—"} <span class="speed-unit">chars/hr</span>
         </span>
+        {#if !parsed.readingSpeed}
+          <span class="speed-note">Needs 30 minutes of reading with characters logged in the last 30 days.</span>
+        {/if}
         <div class="speed-slider-wrap">
           <div class="speed-slider-track">
             <div class="speed-slider-pointer" style="left: {Math.min(95, Math.max(5, (parsed.readingSpeed / 20000) * 100))}%;"></div>
@@ -539,7 +571,7 @@
             style="cursor: {isDragging ? 'grabbing' : 'grab'};"
           >
             <!-- Fixed dimensions lock preserving alignment regardless of viewport bounds -->
-            <div class="heatmap-content-inner">
+            <div class="heatmap-content-inner" style="width: {Math.ceil(heatmapCells.length / 7) * 12 - 2}px;">
               <!-- Months Timeline Labels aligned chronologically starting from January -->
               <div class="heatmap-months font-mono" style="position: relative; height: 14px; margin-bottom: 2px;">
                 {#each monthLabelOffsets as m (m.name)}
@@ -548,7 +580,7 @@
               </div>
               <!-- Grid matrix using CSS columns-major flow layout -->
               <div class="heatmap-grid">
-                {#each finalHeatmapCells as cell (cell.dayKey)}
+                {#each heatmapCells as cell (cell.dayKey)}
                   <div 
                     class="cell level-{cell.level}" 
                     class:outside-year={!cell.inYear}
@@ -615,22 +647,22 @@ Listening: {formatMinutesToHuman(day.listeningMins)}">
   <div class="bottom-trends-panel">
     <!-- Left Split: Pacing metrics -->
     <div class="pacing-grid font-mono">
-      <div class="pacing-card">
+      <div class="pacing-card" title="Average of the last 7 days">
         <span class="pacing-lbl">Daily Pace</span>
         <div class="pacing-val">
-          {formatHoursToHMM(parsed.todayHours || statsData?.totals?.dailyAverageHours || 0)} <span class="val-unit">hrs/day</span>
+          {formatMinutesToHoursStr(pace.daily)} <span class="val-unit">hrs/day</span>
         </div>
       </div>
       <div class="pacing-card">
-        <span class="pacing-lbl">Weekly Pace</span>
+        <span class="pacing-lbl">Last 7 Days</span>
         <div class="pacing-val">
-          {formatHoursToHMM((parsed.todayHours || statsData?.totals?.dailyAverageHours || 0) * 7)} <span class="val-unit">hrs/week</span>
+          {formatMinutesToHoursStr(pace.week)} <span class="val-unit">hrs</span>
         </div>
       </div>
       <div class="pacing-card">
-        <span class="pacing-lbl">Monthly Pace</span>
+        <span class="pacing-lbl">Last 30 Days</span>
         <div class="pacing-val">
-          {formatHoursToHMM((parsed.todayHours || statsData?.totals?.dailyAverageHours || 0) * 30.45)} <span class="val-unit">hrs/month</span>
+          {formatMinutesToHoursStr(pace.month)} <span class="val-unit">hrs</span>
         </div>
       </div>
     </div>
@@ -701,6 +733,7 @@ Listening: {formatMinutesToHuman(day.listeningMins)}">
       </button>
     {/if}
   </div>
+  {/if}
 </div>
 
 <style>
@@ -913,6 +946,44 @@ Listening: {formatMinutesToHuman(day.listeningMins)}">
   .goal-sub {
     font-size: 9.5px;
     color: var(--color-text-muted, #7a8ca5);
+  }
+
+  .goal-setting {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 9.5px;
+    color: var(--color-text-muted, #7a8ca5);
+  }
+
+  .goal-setting input {
+    width: 62px;
+    padding: 3px 6px;
+    background: var(--color-surface, #0d0d1c);
+    border: 1px solid var(--color-border, #1a2235);
+    border-radius: 3px;
+    color: var(--color-text);
+    font-family: var(--font-mono, monospace);
+    font-size: 10px;
+    color-scheme: var(--nt-color-scheme, dark);
+  }
+
+  .goal-setting input:focus-visible {
+    outline: none;
+    border-color: var(--color-accent);
+  }
+
+  .speed-note {
+    font-size: 9px;
+    color: var(--color-text-muted, #7a8ca5);
+  }
+
+  .refresh-error {
+    font-size: 10px;
+    color: var(--color-error);
+    border: 1px solid color-mix(in srgb, var(--color-error) 30%, transparent);
+    border-radius: var(--rounded-box, 6px);
+    padding: 8px 12px;
   }
 
   .no-goal-defined-widget {

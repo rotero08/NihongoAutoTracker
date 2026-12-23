@@ -1,39 +1,44 @@
 /**
  * ── NihongoTracker API Client ────────────────────────────────────────────────
  *
- * Core API interaction layer for submitting immersion logs to the NihongoTracker
- * backend. This module handles authentication, payload normalization, and error
- * reporting for all log submissions across the extension.
- *
- * Used by: popup (Send), settings (Send All), background (EOD flush),
- *          video-tracker (auto-send), text-tracker (direct-send).
+ * Requests to the NihongoTracker backend: catalogue searches and lookups, the
+ * account behind the API key and its stats. Logs themselves are built and sent
+ * by the background queue (lib/queue).
  */
 
-import { browser } from 'wxt/browser';
 import { storage } from 'wxt/utils/storage';
+import { bg } from '../messaging/client';
+import type { ConfigPatch } from '../messaging/protocol';
 import { configStorage } from '../storage/config';
 import { addDebugLog } from '../storage/debug';
 import type { WatchLogType } from '../types';
 import { fetchWithTimeout } from '../utils/net';
-import { notify } from '../utils/toast';
-import { LAST_LOG_SUBMITTED_AT_KEY } from '../constants';
 
 /** Base URL for the NihongoTracker API */
 const API_BASE = 'https://nihongotracker.app/api';
+const API_ORIGIN = new URL(API_BASE).origin;
 
 /** Catalogue searches and lookups are interactive or run inside a poll; neither may hang. */
 const SEARCH_TIMEOUT_MS = 20_000;
+/** Below the stats lock's expiry, so a slow fetch is not repeated alongside itself. */
+const STATS_TIMEOUT_MS = 12_000;
 
 /**
  * Centralized fetch helper for NihongoTracker API calls.
  *
- * Ensures consistent authorization and URL routing.
+ * Ensures consistent authorization and URL routing. The request carries the
+ * user's API key, so any other host is refused.
  */
 export async function fetchNHTApi(
   endpoint: string,
   options: RequestInit = {},
   timeoutMs?: number,
 ): Promise<Response> {
+  const url = endpoint.startsWith('http') ? endpoint : `${API_BASE}${endpoint.startsWith('/') ? '' : '/'}${endpoint}`;
+  if (new URL(url).origin !== API_ORIGIN) {
+    throw new Error(`Refusing to send a NihongoTracker request to ${new URL(url).host}`);
+  }
+
   const config = await configStorage.getValue();
   const apiKey = config?.apiKey ?? '';
 
@@ -43,354 +48,44 @@ export async function fetchNHTApi(
     ...options.headers,
   } as Record<string, string>;
 
-  const url = endpoint.startsWith('http') ? endpoint : `${API_BASE}${endpoint.startsWith('/') ? '' : '/'}${endpoint}`;
-
   const init = { ...options, headers };
   return timeoutMs ? fetchWithTimeout(url, init, timeoutMs) : fetch(url, init);
+}
+
+/** An error reply; `status` lets callers tell an outage from an answer. */
+export function requestError(what: string, status: number): Error & { status: number } {
+  return Object.assign(new Error(`${what} failed (${status})`), { status });
+}
+
+/** Whether a failed request is worth repeating later rather than taking as an answer. */
+export function isTemporaryFailure(error: unknown): boolean {
+  const status = (error as { status?: number })?.status;
+  return status === undefined || status === 408 || status === 425 || status === 429 || status >= 500;
 }
 
 /**
  * Fetch YouTube video information from the NihongoTracker API.
  */
 export async function fetchYoutubeVideoInfo(url: string): Promise<any> {
-  const res = await fetchNHTApi(`/media/youtube/video?url=${encodeURIComponent(url)}`);
+  const res = await fetchNHTApi(`/media/youtube/video?url=${encodeURIComponent(url)}`, {}, SEARCH_TIMEOUT_MS);
   if (!res.ok) throw new Error('Could not fetch video info');
   return res.json();
 }
 
 /**
- * Submit an immersion log to NihongoTracker.
+ * Send a log built by the caller. The background is the only sender, so this
+ * hands the payload over to it from any context.
  *
- * Handles:
- * - API key retrieval from config storage
- * - mediaId correction (swaps 'web-video' for discovered channelId)
- * - Debug logging of request/response
- * - Toast notifications on success/failure
- *
- * @param payload - The log data to submit (video or reading)
- * @param silent - Whether to suppress individual toast notifications (useful for batch sends)
- * @returns Object with `success` boolean and optional `status`/`error`
+ * @param silent - Whether to suppress the success/failure notification
  */
 export async function submitLog(
   payload: Record<string, unknown>,
   silent = false,
 ): Promise<{ success: boolean; status?: number; error?: string }> {
-  // Delegate to background script if running in content script to bypass page CSP restrictions [1]
-  const isContentScript = typeof window !== 'undefined' && typeof document !== 'undefined' && !window.location.protocol.startsWith('chrome-extension') && !window.location.protocol.startsWith('moz-extension');
-  if (isContentScript) {
-    try {
-      // The payload can carry Svelte 5 $state values (e.g. linkedMedia.mediaData from
-      // the reader's Direct Send button), which are reactive Proxies. structuredClone
-      // — used internally by runtime.sendMessage — rejects those with "Proxy object
-      // could not be cloned". Deep-clone to a plain, serializable object first. [FIX]
-      let safePayload: Record<string, unknown> = payload;
-      try {
-        safePayload = JSON.parse(JSON.stringify(payload));
-      } catch {
-        /* Fall back to the original payload; sendMessage will surface any error. */
-      }
-      return await browser.runtime.sendMessage({
-        action: 'SUBMIT_LOG',
-        payload: safePayload,
-        silent
-      });
-    } catch (err: any) {
-      return { success: false, error: err.message || 'Background routing failed' };
-    }
-  }
-
-  const config = await configStorage.getValue();
-  const apiKey = config?.apiKey ?? '';
-
-  if (!apiKey) {
-    if (!silent) notify('Error', 'Missing API key');
-    return { success: false, error: 'Missing API key' };
-  }
-
-  /* Correct mediaId if a better ID was discovered in mediaData */
-  const mediaData = payload.mediaData as any;
-  if (payload.mediaId === 'web-video' && mediaData?.channelId && mediaData.channelId !== 'web-video') {
-    payload.mediaId = mediaData.channelId;
-    if (import.meta.env.DEV) {
-      console.log(`[NAT DEV - API] Correcting mediaId using discovered mediaData ID`, {
-        newMediaId: payload.mediaId,
-      });
-    }
-  }
-
-  if (import.meta.env.DEV) {
-    console.log(`[NAT DEV - API] Submitting Log (${payload.type})`, payload);
-  }
-
-  try {
-    const response = await fetchNHTApi('/logs', {
-      method: 'POST',
-      mode: 'cors',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-    });
-
-    if (response.ok) {
-      let createdLog: any = null;
-      try {
-        createdLog = await response.clone().json();
-      } catch {
-        /* A 2xx without a JSON body is still a created log; there is just no id to attach media to. */
-      }
-
-      if (createdLog?._id && !createdLog.mediaId && hasAssignableMediaData(payload.mediaData)) {
-        await assignMediaToLog(createdLog._id, payload.mediaData as any, apiKey);
-      }
-
-      if (import.meta.env.DEV) {
-        console.log(`[NAT DEV - API] Log sent successfully`);
-      }
-      if (!silent) notify('Success', 'Log sent to NihongoTracker!');
-
-      // Signal to the dashboard that stats are now stale and should be re-fetched.
-      // Only stamp from the authoritative context (background/popup) — content scripts
-      // relay through background which handles the actual submission.
-      try {
-        await storage.setItem(LAST_LOG_SUBMITTED_AT_KEY, Date.now());
-      } catch (err) {
-        // The log itself went through; only the dashboard refresh hint was lost.
-        await addDebugLog('WARN', 'API', 'Could not flag stats as stale after logging', err);
-      }
-
-      return { success: true, status: response.status };
-    } else {
-      const errorText = await response.text();
-      // Keep persistent disk error log on failure so user has diagnostic feedback
-      await addDebugLog('ERROR', 'API', `Log failed with code ${response.status}`, errorText);
-      if (!silent) notify('Error', `Log failed (${response.status}): ${errorText.slice(0, 100)}`);
-      return { success: false, status: response.status, error: errorText };
-    }
-  } catch (err: any) {
-    await addDebugLog('ERROR', 'API', 'Network error', err);
-    if (!silent) notify('Error', err.message);
-    return { success: false, error: err.message };
-  }
-}
-
-/**
- * Resolve video channel media metadata from the NT API.
- *
- * Tries multiple API endpoints in priority order to find metadata
- * (image, description) for a YouTube channel. Falls back to scraping
- * the channel's about page if the API doesn't have it.
- *
- * @param input - Channel ID and/or title to search for
- * @returns Resolved channel metadata (may be partial)
- */
-export async function resolveVideoChannelMedia(input: {
-  channelId?: string;
-  channelTitle?: string;
-  apiKey?: string;
-}): Promise<{
-  channelId?: string;
-  channelTitle?: string;
-  channelImage?: string;
-  channelDescription?: string;
-}> {
-  const channelId = input.channelId?.trim();
-  const channelTitle = input.channelTitle?.trim();
-  if (!channelId && !channelTitle) return {};
-
-  if (import.meta.env.DEV) {
-    console.log(`[NAT DEV - API] Resolving Channel Media`, {
-      input_channelId: channelId,
-      input_channelTitle: channelTitle,
-    });
-  }
-
-  /* Retrieve API key from input or storage */
-  let apiKey = input.apiKey || '';
-  if (!apiKey) {
-    const config = await configStorage.getValue();
-    apiKey = config?.apiKey ?? '';
-  }
-
-  const search = encodeURIComponent(channelId || channelTitle || '');
-  const endpoints = [
-    `/media/youtube/search?search=${search}`,
-    `/media/youtube/search?channelId=${search}`,
-    `/media/search?search=${search}&type=YOUTUBE`,
-    `/media/search?query=${search}&type=YOUTUBE`,
-  ];
-
-  /* Try each endpoint until one returns valid data */
-  for (const endpoint of endpoints) {
-    try {
-      const res = await fetchNHTApi(endpoint, apiKey ? { headers: { 'X-API-Key': apiKey } } : {});
-      if (!res.ok) continue;
-      const data = await res.json();
-      const results: any[] = Array.isArray(data)
-        ? data
-        : Array.isArray(data?.data)
-          ? data.data
-          : [];
-      if (!results.length) continue;
-
-      /* Prefer exact channelId match if searching by ID */
-      const exact = channelId
-        ? results.find((r: any) => (r.channelId || r.contentId || r.id) === channelId)
-        : undefined;
-      const first = exact || results[0];
-      const normalized = normalizeMediaSearchResult(first);
-
-      if (normalized.channelTitle || normalized.channelImage || normalized.channelDescription) {
-        if (channelId && !normalized.channelId) normalized.channelId = channelId;
-        if (import.meta.env.DEV) {
-          console.log(`[NAT DEV - API] Media successfully matched API request`, {
-            endpoint,
-            normalized,
-          });
-        }
-        return normalized;
-      }
-    } catch {
-      /* Continue to next endpoint */
-    }
-  }
-
-  /* Fallback: scrape YouTube channel page for metadata */
-  if (channelId) {
-    const extras = await fetchChannelExtrasFromYouTube(channelId);
-    return {
-      channelImage: extras.channelImage,
-      channelDescription: extras.channelDescription,
-    };
-  }
-
-  return { channelTitle: channelTitle || undefined };
-}
-
-/* ── Internal helpers ─────────────────────────────────────────────────────── */
-
-/**
- * Normalize a raw API search result into a consistent VideoChannelMedia shape.
- * Handles the various field name conventions used by different NT API endpoints.
- */
-function normalizeMediaSearchResult(raw: any): {
-  channelId?: string;
-  channelTitle?: string;
-  channelImage?: string;
-  channelDescription?: string;
-} {
-  const title =
-    raw?.channelTitle ||
-    raw?.contentTitleNative ||
-    raw?.title?.contentTitleNative ||
-    raw?.title?.native ||
-    '';
-  const image =
-    raw?.channelImage || raw?.contentImage || raw?.coverImage || raw?.image || raw?.thumbnail || '';
-  const description =
-    raw?.channelDescription || raw?.description || raw?.contentDescription || '';
-  const id = raw?.channelId || raw?.contentId || raw?.id || '';
-  return {
-    channelId: id || undefined,
-    channelTitle: title || undefined,
-    channelImage: image || undefined,
-    channelDescription: description || undefined,
-  };
-}
-
-function hasAssignableMediaData(mediaData: any): boolean {
-  return Boolean(
-    mediaData?.contentId &&
-    (mediaData?.contentTitleNative ||
-      mediaData?.contentTitleRomaji ||
-      mediaData?.contentTitleEnglish),
-  );
-}
-
-async function assignMediaToLog(logId: string, mediaData: any, apiKey: string) {
-  try {
-    const contentMedia = pruneUndefined({
-      contentId: mediaData.contentId,
-      contentImage: mediaData.contentImage,
-      coverImage: mediaData.coverImage,
-      description: mediaData.description,
-      type: mediaData.type,
-      title: {
-        contentTitleNative: mediaData.contentTitleNative,
-        contentTitleEnglish: mediaData.contentTitleEnglish,
-        contentTitleRomaji: mediaData.contentTitleRomaji,
-      },
-      isAdult: mediaData.isAdult,
-      episodes: mediaData.episodes,
-      duration: mediaData.episodeDuration,
-      chapters: mediaData.chapters,
-      volumes: mediaData.volumes,
-    });
-
-    await fetchNHTApi('/logs/assign-media', {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': apiKey,
-      },
-      body: JSON.stringify([{ logsId: [logId], contentMedia }]),
-    });
-  } catch (err) {
-    await addDebugLog('WARN', 'API', 'Log created but media assignment failed', err);
-  }
-}
-
-function pruneUndefined(value: any): any {
-  if (Array.isArray(value)) return value.map(pruneUndefined);
-  if (!value || typeof value !== 'object') return value;
-  return Object.fromEntries(
-    Object.entries(value)
-      .filter(([, entryValue]) => entryValue !== undefined)
-      .map(([key, entryValue]) => [key, pruneUndefined(entryValue)]),
-  );
-}
-
-/**
- * Scrape a YouTube channel's /about page for metadata (image, description).
- * This is the last-resort fallback when the NT API doesn't have the channel.
- */
-async function fetchChannelExtrasFromYouTube(channelId: string): Promise<{
-  channelImage?: string;
-  channelDescription?: string;
-}> {
-  try {
-    const res = await fetch(`https://www.youtube.com/channel/${channelId}/about`);
-    if (!res.ok) return {};
-    const text = await res.text();
-    let channelDescription = '';
-    let channelImage = '';
-
-    if (typeof DOMParser !== 'undefined') {
-      const doc = new DOMParser().parseFromString(text, 'text/html');
-      channelDescription =
-        doc.querySelector('meta[name="description"]')?.getAttribute('content') ||
-        doc.querySelector('meta[property="og:description"]')?.getAttribute('content') ||
-        '';
-      channelImage =
-        doc.querySelector('meta[property="og:image"]')?.getAttribute('content') || '';
-    } else {
-      const descMatch = text.match(
-        /<meta[^>]+(?:name="description"|property="og:description")[^>]+content="([^"]*)"/i,
-      );
-      const imgMatch = text.match(
-        /<meta[^>]+property="og:image"[^>]+content="([^"]*)"/i,
-      );
-      channelDescription = descMatch?.[1] || '';
-      channelImage = imgMatch?.[1] || '';
-    }
-
-    return {
-      channelImage: channelImage || undefined,
-      channelDescription: channelDescription || undefined,
-    };
-  } catch {
-    return {};
-  }
+  const reply = await bg({ action: 'SUBMIT_LOG', payload, silent });
+  return reply.ok
+    ? { success: true, status: reply.status }
+    : { success: false, status: reply.status, error: reply.error };
 }
 
 /** A media entry from NihongoTracker's catalogue, in one consistent shape. */
@@ -444,6 +139,12 @@ export function normalizeMediaResult(raw: any): MediaSearchResult {
   };
 }
 
+/**
+ * Search the catalogue by title.
+ *
+ * @throws when the search itself failed (network, 401/403, 429, 5xx), so an
+ *   outage is never taken for "no such title"
+ */
 export async function searchMedia(input: {
   search: string;
   type: 'anime' | 'movie' | 'tv_show' | 'manga' | 'reading' | 'vn' | 'game' | 'novel';
@@ -476,7 +177,9 @@ export async function searchMedia(input: {
   }
 
   const response = await fetchNHTApi(endpoint, {}, SEARCH_TIMEOUT_MS);
-  if (!response.ok) return [];
+  // A rejected query or nothing at this address is an answer: there are no results.
+  if (response.status === 400 || response.status === 404) return [];
+  if (!response.ok) throw requestError('Search', response.status);
   const data = await response.json();
 
   let rawResults: any[] = [];
@@ -510,11 +213,17 @@ export async function fetchMediaById(
     SEARCH_TIMEOUT_MS,
   );
   if (response.status === 404) return null;
-  if (!response.ok) throw new Error(`Media lookup failed (${response.status})`);
+  if (!response.ok) throw requestError('Media lookup', response.status);
   return normalizeMediaResult(await response.json());
 }
 
-/* ── Stats & Verification Helpers ── */
+/* ── Account ──────────────────────────────────────────────────────────────── */
+
+/** Change settings through the background, the one writer of the config. `null` removes a key. */
+export async function patchConfig(patch: ConfigPatch): Promise<void> {
+  const reply = await bg({ action: 'CONFIG_PATCH', patch });
+  if (!reply.ok) throw new Error(reply.error);
+}
 
 /**
  * Check an API key and learn whose it is.
@@ -536,8 +245,37 @@ export async function verifyApiKey(key: string): Promise<{ success: boolean; use
     }
     return { success: false, error: `Could not verify the API key (${response.status})` };
   } catch (err: any) {
-    return { success: false, error: err.message };
+    return { success: false, error: `Could not reach NihongoTracker: ${err.message}` };
   }
+}
+
+/** Everything cached for one account; the server's history of each media included. */
+const ACCOUNT_CACHE_KEYS = [
+  'local:userStats',
+  'local:userStatsLastFetched',
+  'local:userStatsFetchingLock',
+  'local:mediaHistory',
+] as const;
+
+/**
+ * Save an API key (empty removes it) and check whose it is. A different key is
+ * a different account: its username and everything cached for the old one are
+ * dropped first.
+ */
+export async function connectApiKey(key: string): Promise<{ username?: string; error?: string }> {
+  const current = (await configStorage.getValue())?.apiKey ?? '';
+  if (current !== key) {
+    await patchConfig({ apiKey: key || null, username: null, userStatsCache: null } as ConfigPatch);
+    await Promise.all(ACCOUNT_CACHE_KEYS.map((cacheKey) => storage.removeItem(cacheKey)));
+  }
+  if (!key) return {};
+
+  const result = await verifyApiKey(key);
+  if (!result.success || !result.username) return { error: result.error ?? 'Could not verify the API key' };
+  // Another key may have been saved while this one was being checked.
+  if ((await configStorage.getValue()).apiKey !== key) return {};
+  await patchConfig({ username: result.username });
+  return { username: result.username };
 }
 
 /**
@@ -556,81 +294,100 @@ export async function resolveUsername(): Promise<string | undefined> {
     return undefined;
   }
 
-  // Merge into the latest config rather than the copy read before the request.
-  await configStorage.setValue({ ...(await configStorage.getValue()), username: result.username });
+  // The key may have been replaced while it was being checked.
+  if ((await configStorage.getValue()).apiKey !== config.apiKey) return undefined;
+  try {
+    await patchConfig({ username: result.username });
+  } catch (err) {
+    // Only the next lookup is slower; a content script may not save settings at all.
+    await addDebugLog('WARN', 'API', 'Could not store the username', err);
+  }
   return result.username;
 }
 
+/* ── Stats ────────────────────────────────────────────────────────────────── */
+
 export async function fetchUserStats(username: string): Promise<any> {
-  const url = `/users/${encodeURIComponent(username)}/stats`;
-  const response = await fetchNHTApi(url);
-  if (!response.ok) {
-    throw new Error(`Failed to fetch stats: ${response.statusText}`);
-  }
+  // Days are grouped in this computer's time zone, the one "today" is read in.
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const query = zone && zone !== 'Etc/Unknown' ? `?timezone=${encodeURIComponent(zone)}` : '';
+  const response = await fetchNHTApi(`/users/${encodeURIComponent(username)}/stats${query}`, {}, STATS_TIMEOUT_MS);
+  if (!response.ok) throw requestError('Fetching stats', response.status);
   return await response.json();
 }
 
+/** Profile XP and day start hour, which only the key's own account reports. */
+async function fetchOwnProfile(): Promise<{ profile?: any; error?: string }> {
+  try {
+    const response = await fetchNHTApi('/users/me', {}, STATS_TIMEOUT_MS);
+    if (response.ok) return { profile: await response.json() };
+    if (response.status === 401 || response.status === 403) return { error: 'NihongoTracker rejected your API key' };
+  } catch {
+    /* The stats request reports outages; the profile only adds to them. */
+  }
+  return {};
+}
+
+const FETCH_COOLDOWN_MS = 5 * 60 * 1000;
+const LOCK_TIMEOUT_MS = 15_000;
+
 /**
- * Cohesive, fetch-and-cache coordinator enforcing standard cache timeout boundaries (5-minute TTL).
- * Prevents redundant server queries across separate options tabs and the popup using a storage-backed lock.
+ * The account's stats, fetched at most every 5 minutes (unless `force`) and by
+ * one context at a time, through a storage-backed lock. `local:userStats` is
+ * stamped with its owner, so one account's cache is never shown for another.
+ *
+ * @returns the freshest stats available, and why they could not be refreshed
  */
-export async function fetchAndCacheUserStats(username: string, force = false): Promise<any> {
-  const FETCH_COOLDOWN = 5 * 60 * 1000;
-  const LOCK_TIMEOUT = 15000; // 15-second safety boundary
+export async function refreshUserStats(username: string, force = false): Promise<{ stats: any; error?: string }> {
   const lockKey = 'local:userStatsFetchingLock';
   const lastFetchedKey = 'local:userStatsLastFetched';
   const statsKey = 'local:userStats';
+  let cached: any = null;
 
   try {
-    const lastFetched = await storage.getItem<number>(lastFetchedKey) || 0;
+    const stored = await storage.getItem<any>(statsKey);
+    cached = stored && (!stored.natUsername || stored.natUsername === username) ? stored : null;
+    const lastFetched = (await storage.getItem<number>(lastFetchedKey)) || 0;
     const now = Date.now();
 
-    if (!force && (now - lastFetched <= FETCH_COOLDOWN)) {
-      return await storage.getItem(statsKey);
-    }
+    if (!force && cached && now - lastFetched <= FETCH_COOLDOWN_MS) return { stats: cached };
 
-    // Check if another context is already fetching (lock is active and not stale)
+    // Another context is already fetching; its result arrives through storage.
     const lockActiveSince = await storage.getItem<number>(lockKey);
-    if (lockActiveSince && (now - lockActiveSince < LOCK_TIMEOUT)) {
-      // Another context is actively fetching — return cached data to avoid a duplicate request
-      return await storage.getItem(statsKey);
-    }
+    if (lockActiveSince && now - lockActiveSince < LOCK_TIMEOUT_MS) return { stats: cached };
 
-    // Acquire lock
     await storage.setItem(lockKey, now);
-
     try {
-      const statsPromise = fetchUserStats(username);
-      const profilePromise = fetchNHTApi(`/users/${encodeURIComponent(username)}`)
-        .then(res => res.ok ? res.json() : null)
-        .catch(() => null);
+      const apiKey = (await configStorage.getValue())?.apiKey;
+      const [stats, { profile, error }] = await Promise.all([fetchUserStats(username), fetchOwnProfile()]);
 
-      const [stats, profile] = await Promise.all([statsPromise, profilePromise]);
-
-      if (stats && profile?.stats) {
-        stats.userXp = profile.stats.userXp;
-        stats.userLevel = profile.stats.userLevel;
-        stats.userXpToNextLevel = profile.stats.userXpToNextLevel;
-        stats.userXpToCurrentLevel = profile.stats.userXpToCurrentLevel;
+      const own = profile?.username === username ? profile : undefined;
+      if (own?.stats) {
+        stats.userXp = own.stats.userXp;
+        stats.userLevel = own.stats.userLevel;
+        stats.userXpToNextLevel = own.stats.userXpToNextLevel;
+        stats.userXpToCurrentLevel = own.stats.userXpToCurrentLevel;
       }
+      // "Today" starts at this hour for this account (the server groups days by it).
+      const dayStartHour = own?.settings?.dayStartHour ?? cached?.dayStartHour;
+      if (Number.isInteger(dayStartHour)) stats.dayStartHour = dayStartHour;
+      stats.natUsername = username;
 
-      await Promise.all([
-        storage.setItem(statsKey, stats),
-        storage.setItem(lastFetchedKey, Date.now())
-      ]);
-      return stats;
+      // The key was changed meanwhile: these belong to the previous account.
+      if ((await configStorage.getValue())?.apiKey !== apiKey) return { stats: null };
+      await storage.setItem(statsKey, stats);
+      await storage.setItem(lastFetchedKey, Date.now());
+      return { stats, error };
     } finally {
       // Release lock — use removeItem for reliable cleanup across all storage backends
       await storage.removeItem(lockKey);
     }
-  } catch (err) {
-    console.error('Failed to fetch and cache user stats:', err);
-    // Ensure lock is released even on unexpected errors
-    try {
-      await storage.removeItem(lockKey);
-    } catch {
-      /* Storage itself is failing; the lock expires on its own after LOCK_TIMEOUT. */
-    }
-    return await storage.getItem(statsKey);
+  } catch (err: any) {
+    await addDebugLog('WARN', 'API', 'Failed to fetch and cache user stats', err);
+    return { stats: cached, error: err?.message || 'Could not fetch stats' };
   }
+}
+
+export async function fetchAndCacheUserStats(username: string, force = false): Promise<any> {
+  return (await refreshUserStats(username, force)).stats;
 }

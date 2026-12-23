@@ -11,6 +11,13 @@ const __dirname = path.dirname(__filename);
 const log = (...args) => console.log(...args);
 const error = (...args) => console.error(...args);
 
+// AMO renders only basic Markdown, so headings become bold lines and rules are dropped.
+const forAmo = (markdown) => markdown
+    .replace(/^#{1,6}[ \t]+(.+)$/gm, '**$1**')
+    .replace(/^---+[ \t]*$/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
 // Generate JWT for authentication with Firefox AMO API
 function generateToken(issuer, secret) {
     const issuedAt = Math.floor(Date.now() / 1000);
@@ -50,31 +57,33 @@ async function run() {
         content = content.substring(0, 2995) + '...';
     }
 
+    const privacyPath = path.resolve(__dirname, '../../PRIVACY.md');
+    const privacy = forAmo(fs.readFileSync(privacyPath, 'utf-8'));
+
     const token = generateToken(issuer, secret);
 
-    log("Updating store page description on Firefox AMO...");
+    // Update listing details on AMO via PATCH requests
+    async function patch(endpoint, body, what) {
+        log(`Updating the ${what} on Firefox AMO...`);
+        const response = await fetch(`https://addons.mozilla.org/api/v5/addons/addon/${addonId}/${endpoint}`, {
+            method: 'PATCH',
+            headers: {
+                'Authorization': `JWT ${token}`,
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(body)
+        });
 
-    // Update listing details on AMO via PATCH request
-    const response = await fetch(`https://addons.mozilla.org/api/v5/addons/addon/${addonId}/`, {
-        method: 'PATCH',
-        headers: {
-            'Authorization': `JWT ${token}`,
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-            description: {
-                'en-US': content
-            }
-        })
-    });
-
-    if (response.ok) {
-        log("Successfully updated extension store page description.");
-    } else {
-        const errData = await response.json();
-        error("Failed to update store page description:", JSON.stringify(errData, null, 2));
-        process.exit(1);
+        if (!response.ok) {
+            const errData = await response.text();
+            error(`Failed to update the ${what} (HTTP ${response.status}):`, errData);
+            process.exit(1);
+        }
+        log(`Successfully updated the ${what}.`);
     }
+
+    await patch('', { description: { 'en-US': content } }, 'store page description');
+    await patch('eula_policy/', { privacy_policy: { 'en-US': privacy } }, 'privacy policy');
 }
 
 run().catch(err => {

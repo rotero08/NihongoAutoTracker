@@ -14,8 +14,11 @@ stats-*.json
 .wxt
 web-ext.config.ts
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+web-ext-artifacts
+.amo-upload-uuid
+.release-notes-tmp
 .claude
 
 # Editor directories and files
