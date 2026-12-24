@@ -23,6 +23,7 @@ jobs:
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '24'
+          package-manager-cache: false # Defaults to on via packageManager in package.json, and pnpm isn't installed here
 
       - name: Run Sync Script
         env:
